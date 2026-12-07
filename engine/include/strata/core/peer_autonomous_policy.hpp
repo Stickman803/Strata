@@ -19,22 +19,26 @@ enum class PeerAutoVerdict {
     On,               ///< every expert is on a card, main card sm_120, no adaptive overlap
     OnForced,         ///< as On or lossy, on a main card that is not sm_120, because of STRATA_PEER_AUTONOMOUS_FORCE=1
     OnLossy,          ///< STRATA_PEER_AUTONOMOUS_LOSSY=1: experts on neither card are left out (changes answers)
+    OnHybrid,         ///< STRATA_PEER_AUTONOMOUS_HYBRID=1: peer runs autonomous on its own flag while CPU computes uncovered experts (exact)
     OffAdaptOverlap,  ///< STRATA_ADAPT_OVERLAP=1 is on: the window would not wait for the adaptive copies
     OffNotSm120,      ///< the main card is not sm_120 (and no FORCE)
-    OffSpill,         ///< some experts are on neither card (and no LOSSY)
+    OffSpill,         ///< some experts are on neither card (and no LOSSY / HYBRID)
 };
 
 /// `uncovered`: how many (layer, expert) pairs are on neither card; -1: not known (the main card's table is not per layer here: judged as spill).
-inline PeerAutoVerdict peer_autonomous_decide(bool adapt_overlap, bool main_sm120, bool force, bool lossy, int64_t uncovered) {
+inline PeerAutoVerdict peer_autonomous_decide(bool adapt_overlap, bool main_sm120, bool force, bool lossy, int64_t uncovered,
+                                              bool hybrid = false) {
     if (adapt_overlap) return PeerAutoVerdict::OffAdaptOverlap;
     if (!main_sm120 && !force) return PeerAutoVerdict::OffNotSm120;
+    if (hybrid) return PeerAutoVerdict::OnHybrid;
     if (lossy) return main_sm120 ? PeerAutoVerdict::OnLossy : PeerAutoVerdict::OnForced;
     if (uncovered != 0) return PeerAutoVerdict::OffSpill;
     return main_sm120 ? PeerAutoVerdict::On : PeerAutoVerdict::OnForced;
 }
 
 inline bool peer_autonomous_on(PeerAutoVerdict v) {
-    return v == PeerAutoVerdict::On || v == PeerAutoVerdict::OnForced || v == PeerAutoVerdict::OnLossy;
+    return v == PeerAutoVerdict::On || v == PeerAutoVerdict::OnForced || v == PeerAutoVerdict::OnLossy ||
+           v == PeerAutoVerdict::OnHybrid;
 }
 
 }  // namespace strata::core

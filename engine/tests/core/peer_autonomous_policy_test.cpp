@@ -29,10 +29,16 @@ int main() {
     CHECK(peer_autonomous_decide(false, true, false, false, -1) == PeerAutoVerdict::OffSpill);      // table not known: judged as spill
     CHECK(peer_autonomous_decide(false, true, false, true, 12344) == PeerAutoVerdict::OnLossy);
     CHECK(peer_autonomous_decide(false, true, true, false, 12344) == PeerAutoVerdict::OffSpill);    // FORCE is about the card, not the experts
+    // hybrid exact mode: runs with uncovered > 0 without LOSSY, still obeys adapt_overlap and sm_120/force
+    CHECK(peer_autonomous_decide(false, true, false, false, 2646, true) == PeerAutoVerdict::OnHybrid);
+    CHECK(peer_autonomous_decide(false, false, true, false, 2646, true) == PeerAutoVerdict::OnHybrid);
+    CHECK(peer_autonomous_decide(false, false, false, false, 2646, true) == PeerAutoVerdict::OffNotSm120);
+    CHECK(peer_autonomous_decide(true, true, true, false, 2646, true) == PeerAutoVerdict::OffAdaptOverlap);
     // what counts as "on"
     CHECK(peer_autonomous_on(PeerAutoVerdict::On));
     CHECK(peer_autonomous_on(PeerAutoVerdict::OnForced));
     CHECK(peer_autonomous_on(PeerAutoVerdict::OnLossy));
+    CHECK(peer_autonomous_on(PeerAutoVerdict::OnHybrid));
     CHECK(!peer_autonomous_on(PeerAutoVerdict::OffNotSm120));
     CHECK(!peer_autonomous_on(PeerAutoVerdict::OffSpill));
     if (failed) return 1;

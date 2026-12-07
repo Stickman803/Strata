@@ -108,11 +108,13 @@ public:
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
     uint32_t* h_seq() const { return h_seq_; }
+    uint32_t* h_peer_flag() const { return h_peer_flag_; }
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
     float* h_ymiss() const { return h_ymiss_; }
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
+    bool peer_hybrid() const { return peer_hybrid_; }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -905,6 +907,9 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    bool peer_hybrid_ = false;
+    uint32_t* h_peer_flag_ = nullptr; uint32_t* m_peer_flag_ = nullptr;
+    uint32_t* h_peer_err_ = nullptr;  uint32_t* m_peer_err_ = nullptr;
 
     // device
     void* arena_ = nullptr;

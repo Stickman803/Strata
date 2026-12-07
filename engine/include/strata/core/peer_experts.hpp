@@ -110,6 +110,8 @@ public:
                                const float* h_x, const int32_t* h_ids, float* h_ymiss);
     bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);    bool autonomous() const { return autonomous_; }
     void set_autonomous(bool on) { autonomous_ = on; }
+    bool hybrid() const { return hybrid_; }
+    void set_hybrid(bool on) { hybrid_ = on; }
     double gib() const { return cache_.gib(); }
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
@@ -154,6 +156,7 @@ private:
     bool signaled_target_flag_ = false;
     uint32_t seq_ = 0;
     bool autonomous_ = false;
+    bool hybrid_ = false;
     uint32_t* d_seq_[2] = {nullptr, nullptr};
     uint32_t* d_target_flag_p_[2] = {nullptr, nullptr};
     const float* d_m_x_[2] = {nullptr, nullptr};

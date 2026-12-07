@@ -218,6 +218,7 @@ void PeerExperts::close() {
     d_target_flag_ = nullptr;
     signaled_target_flag_ = false;
     autonomous_ = false;
+    hybrid_ = false;
     seq_ = 0;
     stream_ = refill_ = nullptr;
     refill_ev_ = nullptr;
@@ -369,6 +370,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         }
     } else {
         autonomous_ = false;
+    hybrid_ = false;
     }
     if (auto_env) {
         std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS requested: buffers %s (p2p=%d, direct=%d); the main card and the experts decide below\n",
@@ -482,13 +484,18 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
             d_blocks_finished_arr_ + (step % 256), s, d_flag, want
         );
     }
+    // Windows WDDM batches queued stream work until a driver call flushes it (#2188):
+    // kick the peer GPU's autonomous window now.
+    (void) cudaStreamQuery(s);
     return true;
 }
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out, uint32_t want_flag) {
     if (autonomous_) {
-        signaled_target_flag_ = true;
+        // Hybrid autonomous peer: peer GPU raises its dedicated h_peer_flag_ in launch_window(),
+        // while the host CPU pool computes uncovered experts and raises h_flag_.
+        signaled_target_flag_ = !hybrid_;
         launched_direct_ = true;
         return true;
     }
@@ -576,6 +583,9 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         launched_direct_ = true;
         if (flag_target != nullptr) {
             signaled_target_flag_ = true;
+            // Windows WDDM batches queued stream work until a driver call flushes it (#2188):
+            // finish() returns immediately when signaled_target_flag_ is set, so kick the peer queue now.
+            (void) cudaStreamQuery(s);
         }
         return true;
     }
