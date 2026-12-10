@@ -31,6 +31,7 @@
 
 #include <vector>
 
+namespace strata::kernels { struct H2Head; }
 namespace strata::core {
 
 class NativeHead;
@@ -142,6 +143,12 @@ public:
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
+    static int ahead_mode();                         ///< STRATA_DF2_AHEAD: 0 off, 1 on its own stream, 2 behind the verify window
+    bool ahead_queue(void* verifier_stream);         ///< mode 2: the waiting round goes on that stream (no flush); false: it cannot
+    bool ahead_waiting() const { return ahead_pending_; }
+    bool riding() const { return ahead_live_; }      ///< the round just launched is the one that was waiting
+    void resident() const;                           ///< STRATA_DQ: returns once that round's program has all its groups on the card (a kernel that waits may only come after them)
+    void ahead_drop() { ahead_cancel(); }            ///< the waiting round does nothing; returns when its stream has drained
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
@@ -156,6 +163,9 @@ public:
     bool tree_mode() const { return tree_mode_; }
     /// Populate `plan` from the most recent draft() / draft_finish() when tree_mode() is enabled.
     void last_tree(strata::spec::TreePlan& plan) const;
+
+    /// STRATA_SPEC_GUMBEL=1: a sampled request's drafts are picked with the target sampler's own noise (kernels/cuda/dflash2.cu df2_gumbel).  Before its first draft.
+    void set_coupling(uint64_t seed, bool on) { if (h_meta_ != nullptr) { h_meta_[21] = (int32_t) (uint32_t) seed; h_meta_[22] = (int32_t) (uint32_t) (seed >> 32); h_meta_[23] = on ? 1 : 0; } }
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -241,9 +251,33 @@ private:
     cudaStream_t cs2_ = nullptr;    ///< the context update's branch of the round graph
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
+    void* prog_ = nullptr;          ///< STRATA_SIDE & 64: the resident program's device state (kernels::df2_prog_alloc)
+    int prog_state_ = 0;            ///< 0 not asked yet, 1 on, -1 off (the switch, the card or the pack's shape)
+    bool prog_one_ = false;         ///< capture(): the context phases ride in the block's launch (one launch a round)
+    const float* prog_taps_ = nullptr;
+    int prog_n_ = 0;                ///< context rows waiting for the block's launch
+    bool prog_ready();
+    // STRATA_DF2_AHEAD=1 (needs STRATA_SIDE & 64): ONE graph for every row count, submitted when the round before it ends; its first node waits for the
+    // host's bell (h_meta_[20]; the row count rides in [19]) and answers in h_out_[32].  Anything else that uses the stream cancels it first.
+    cudaGraphExec_t exec_ahead_ = nullptr;
+    bool prog_np_ = false;          ///< recording that graph: the program reads n on the device
+    bool ahead_pending_ = false;    ///< it is on the stream, waiting for the bell
+    bool ahead_live_ = false;       ///< this round runs in it (draft_launch rang, draft_finish has not read)
+    int ahead_fail_ = 0;            ///< waits that gave up; two switch the path off
+    bool ahead_off_ = false;
+    /// STRATA_DF2_AHEAD=2: the waiting round rides behind the verify window, on the verifier's own stream and in the same submission; the host rings it
+    /// the moment it has read the window's picks.  Nothing else may go on that stream until the round was rung or cancelled.
+    cudaStream_t behind_cs_ = nullptr, live_cs_ = nullptr;
+    cudaStream_t ahead_cs() const { return behind_cs_ != nullptr ? behind_cs_ : cs_; }
+    bool ahead_capture(const float* taps, std::string& err);
+    void ahead_submit();
+    void ahead_cancel();
+    bool ahead_ring(int n_new, int64_t pos0, int32_t anchor);
+    void prog_launch(const float* taps, int n, int first, int last, cudaStream_t cs);
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
+    kernels::H2Head* dh2_ = nullptr;   ///< STRATA_H2: the draft head as a search (rdna_head.hpp; STRATA_DF2_H2=0: off)
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
@@ -269,6 +303,7 @@ private:
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
     bool log_on_ = false;           ///< set by init_ring_log() once the pinned staging exists
     uint64_t stash_budget_ = 256ull << 20;
+    int8_t* m_logq_ = nullptr; float* m_logd_ = nullptr;   ///< the card's addresses of the two below
     int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [kRows][N_] ...
     float* h_logd_ = nullptr;       ///< ... and scales [kRows][N_ / 32], filled by the update's graph
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*

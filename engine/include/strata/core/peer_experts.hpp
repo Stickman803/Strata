@@ -60,8 +60,12 @@ public:
     void close();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
+    /// STRATA_PEER_PF: the experts the peer's idle waves read into its cache, 16 words a layer (0: how many, 1..8: the ids as bytes); null when off.
+    uint32_t* hot_list() const { return h_hot_; }
+    int hot_n() const { return hot_n_; }
 
     /// Whether the peer holds (layer, expert) right now.
+    const int32_t* res_row(int64_t layer) const { return res_.data() + layer * n_expert_; }
     bool has(int64_t layer, int64_t expert) const { return res_[(size_t) (layer * n_expert_ + expert)] >= 0; }
 
     /// The device address of (layer, expert)'s blob on the peer, or null when it is not resident.
@@ -108,8 +112,25 @@ public:
     bool signaled_target_flag() const { return signaled_target_flag_; }
     bool bind_verifier_buffers(int par, volatile uint32_t* h_seq, volatile uint32_t* h_flag,
                                const float* h_x, const int32_t* h_ids, float* h_ymiss);
-    bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);    bool autonomous() const { return autonomous_; }
+    /// STRATA_PEER_SUM: the window's mapped routing weights (T * k floats), for the on-card weighted sum.  Cheap to
+    /// call before every window: it maps once per pointer.
+    bool bind_verifier_weights(int par, const float* h_w);
+    /// STRATA_PEER_PROG & 2: the doorbell's activations also come as a q8_1 image, `off` floats into them (0: none)
+    void set_q8_ring(int par, int64_t off) { if (par >= 0 && par < 2) q8_off_[par] = off; }
+    bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);
+    /// launch_window, on a helper thread with STRATA_PEER_ASYNC_LAUNCH=1: the primary's graph need not wait for the
+    /// peer's ~200 launches.  A failure there leaves the peer's flag down, which the primary's bounded wait reports.
+    bool begin_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);
+    void join_window();                               ///< the helper has queued the whole window (no-op without one)
+    bool drain(int timeout_ms);                       ///< every queued peer kernel has run
+    /// the word both cards' bounded waits mark when they give up (hybrid windows), as the peer sees it
+    bool bind_window_error(int par, uint32_t* h_err);
+    double ms_window = 0;                             ///< host time in launch_window, and its calls (STRATA_PEER_PROBE)
+    int64_t n_window = 0;
+    bool autonomous() const { return autonomous_; }
     void set_autonomous(bool on) { autonomous_ = on; }
+    bool hybrid() const { return hybrid_; }
+    void set_hybrid(bool on) { hybrid_ = on; }
     double gib() const { return cache_.gib(); }
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
@@ -157,11 +178,20 @@ private:
     bool signaled_target_flag_ = false;
     uint32_t seq_ = 0;
     bool autonomous_ = false;
+    bool hybrid_ = false;
+    struct WindowWorker;                              ///< STRATA_PEER_ASYNC_LAUNCH's thread
+    WindowWorker* worker_ = nullptr;
+    uint32_t* d_win_err_[2] = {nullptr, nullptr};
     uint32_t* d_seq_[2] = {nullptr, nullptr};
     uint32_t* d_target_flag_p_[2] = {nullptr, nullptr};
     const float* d_m_x_[2] = {nullptr, nullptr};
     const int32_t* d_m_ids_[2] = {nullptr, nullptr};
     float* d_m_ymiss_[2] = {nullptr, nullptr};
+    const float* d_m_w_[2] = {nullptr, nullptr};      ///< STRATA_PEER_SUM
+    const float* h_w_bound_[2] = {nullptr, nullptr};
+    int64_t q8_off_[2] = {0, 0};                      ///< STRATA_PEER_PROG: the window as one resident program
+    void* prog_[2] = {nullptr, nullptr};
+    uint32_t* h_hot_ = nullptr; uint32_t* d_hot_ = nullptr; int hot_n_ = 0;   // STRATA_PEER_PF
     int32_t* d_res_peer_ = nullptr;
     unsigned long long* d_slot_off_peer_ = nullptr;
     PeerPlanDevice* d_plans_ = nullptr;

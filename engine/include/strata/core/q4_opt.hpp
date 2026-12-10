@@ -34,6 +34,13 @@ inline bool q4_opt_enabled() {
         return v != nullptr && v[0] == '0';
     }();
     if (env_off) return false;
+    // An explicit STRATA_Q4_OPT=1 switches the paths on for any HIP card (the RDNA2 leap engine runs the RX 6700 XT + RX 6600 pair this way,
+    // as every HIP q4_lite build did before the RDNA23 gate).
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_Q4_OPT");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (env_on) return true;
     if (strata::core::rdna23_active()) return true;
     if (strata::core::q4_arch_enabled()) return true;
 #if defined(STRATA_HALO_Q4_BUILD)

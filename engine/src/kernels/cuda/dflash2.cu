@@ -9,6 +9,9 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "s26_tsum.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "rdna_side_df.cuh"   // STRATA_SIDE & 16: the drafter's Q4_0 matrices, sideways
+#endif
 
 #if !defined(__HIPCC__)
 #include <cuda_bf16.h>
@@ -24,6 +27,7 @@
 #include <string>
 
 namespace strata::kernels {
+bool rdna_side_on_bit(int bit);   // rdna_mmvq.cu
 namespace {
 
 constexpr int HD = kDf2Hd;
@@ -292,6 +296,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
                 for (int j = 0; j < 4; ++j) {
                     const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
                     bool ok = k < nkeys;
+                    if (ok && k >= nctx && (variant & 4)) ok = k - nctx <= row;   // causal inside the block
                     if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];   // s + row - j < window, and the slot holds that row
                     else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
@@ -1785,11 +1790,19 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     return (float) ((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
 }
 
-// ---- the selector's walk: one block of 256 threads (fallback when rows <= 1 or no pair scratch)
+// ---- the selector's walk: one block of 256 threads (fallback when rows <= 1 or no pair scratch, and the coupled / calibrated walk)
+// Coupled drafts (STRATA_SPEC_GUMBEL=1, a sampled request): the target's token at position s + i is argmax(log p + G), G a hash of (seed, position, token) (sampler.cu gumbel_exp),
+// so the walk picks argmax(beta log q + G) with the same G over the candidates top-p keeps.  beta > 1 trusts q less where the drafter, not the target, is unsure.
+struct Df2Couple { float beta, kappa, top_p, a[2], b[2]; };   // a, b: the reported confidence is sigmoid(a + b logit(p)), the first draft's and the later ones'
+__device__ __forceinline__ float df2_gumbel(uint64_t seed, uint64_t counter, uint32_t token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; z ^= z >> 31;
+    return (float) -log(-log(((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0)));
+}
 template <bool Q4>
 __global__ void select_kernel(const float* hp_, const float* unary_, const int32_t* tok_,
                               const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                              const int32_t* anchor_tok_, int32_t* out_tok_, float* out_prob_) {
+                              const int32_t* anchor_tok_, int32_t* out_tok_, float* out_prob_, Df2Couple cp) {
     const float* DF2_PDL_RESTRICT hp = hp_;
     const float* DF2_PDL_RESTRICT unary = unary_;
     const int32_t* DF2_PDL_RESTRICT tok = tok_;
@@ -1797,7 +1810,9 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
     int32_t* DF2_PDL_RESTRICT out_tok = out_tok_;
     float* DF2_PDL_RESTRICT out_prob = out_prob_;
     __shared__ float vp[256];
-    __shared__ float sc[kDf2TopK];
+    __shared__ float sc[kDf2TopK], sv[kDf2TopK];
+    const int32_t* const meta = anchor_tok - 16;   // the round's meta words: 17 the first draft's counter, 21-22 the request's seed, 23 coupled
+    const bool coupled = cp.beta > 0.0f && meta[23] != 0;
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     pdl_wait();
@@ -1827,6 +1842,18 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
             if (lane == 0) sc[j] = unary[i * kDf2TopK + j] + acc;
         }
         __syncthreads();
+        if (coupled) {
+            if (tid < kDf2TopK) {
+                float mx = sc[0], z = 0.0f, better = 0.0f;
+                for (int j = 1; j < kDf2TopK; ++j) mx = fmaxf(mx, sc[j]);
+                for (int j = 0; j < kDf2TopK; ++j) { const float e = __expf(sc[j] - mx); z += e; if (sc[j] > sc[tid] || (sc[j] == sc[tid] && j < tid)) better += e; }
+                const uint64_t seed = (uint64_t) (uint32_t) meta[21] | (uint64_t) (uint32_t) meta[22] << 32;
+                sv[tid] = better < cp.top_p * z ? cp.beta * (sc[tid] - mx - logf(z)) + df2_gumbel(seed, (uint64_t) (uint32_t) meta[17] + (uint64_t) i, (uint32_t) tok[i * kDf2TopK + tid]) : -1e30f;
+            }
+            __syncthreads();
+            if (tid < kDf2TopK) sc[tid] = cp.kappa * sv[tid];
+            __syncthreads();
+        }
         if (i == rows - 1) pdl_trigger();
         if (tid == 0) {
             int bj = 0;
@@ -1836,7 +1863,8 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
             float z = 0.0f;
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
             out_tok[i] = tok[i * kDf2TopK + bj];
-            out_prob[i] = 1.0f / z;
+            const int c1 = i > 0;
+            out_prob[i] = cp.b[c1] == 1.0f && cp.a[c1] == 0.0f ? 1.0f / z : 1.0f / (1.0f + __expf(cp.b[c1] * logf(fmaxf(z - 1.0f, 5e-4f)) - cp.a[c1]));
             prev = out_tok[i];
         }
         __syncthreads();
@@ -2121,6 +2149,37 @@ void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const
 #endif
 }
 
+namespace {
+// STRATA_DF2_AHEAD (see df2_wait_meta in the header)
+__global__ void wait_meta_kernel(const volatile int32_t* bell, volatile int32_t* ack, int32_t* __restrict__ dst, const volatile int32_t* src, int n, int n_slot,
+                                 unsigned long long timeout_ns) {
+    __shared__ int go_s;
+    if (threadIdx.x == 0) {
+        int go = 1;
+#if defined(__HIPCC__)
+        const unsigned long long t0 = wall_clock64() * 10ull;
+        unsigned iter = 0;
+        while (*bell == 0) {
+            strata_spin_pause();
+            if ((++iter & 63u) == 0u && wall_clock64() * 10ull - t0 > timeout_ns) { go = *bell != 0 ? 1 : 0; break; }
+        }
+#else
+        while (*bell == 0) strata_spin_pause();
+#endif
+        __threadfence_system();
+        go_s = go;
+    }
+    __syncthreads();
+    const int go = go_s;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = (i == n_slot && go == 0) ? -1 : src[i];
+    if (threadIdx.x == 0) { *ack = go != 0 ? 1 : 2; __threadfence_system(); }
+}
+}  // namespace
+void df2_wait_meta(const int32_t* bell, int32_t* ack, int32_t* dst, const int32_t* src, int n, int n_slot, unsigned timeout_ms, void* stream) {
+    wait_meta_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(bell, ack, dst, src, n, n_slot, (unsigned long long) timeout_ms * 1000000ull);
+    check("wait_meta");
+}
+
 void df2_rope_inv(float theta, double* inv, void* stream) {
     rope_inv_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(theta, inv);
     check("rope_inv");
@@ -2250,6 +2309,21 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     }
 #else
     (void) prefer_tc;
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+    if (mats[0].q4 && g_gemm_variant == 0 && rdna_side_on_bit(16)) {   // STRATA_SIDE & 16 (gfx103x): one lane a 32-weight block, activations in registers
+        static const int rf = [] { const char* e = std::getenv("STRATA_DF2_SIDE_R"); return e ? std::atoi(e) : 0; }();   // 8, 16, 32 rows a wave (0: by size)
+        static bool said = false;
+        dfs::Segs ss;
+        ss.n = n;
+        for (int i = 0; i < n; ++i)
+            ss.s[i] = dfs::Seg{reinterpret_cast<const uint8_t*>(segs.s[i].q), reinterpret_cast<const uint16_t*>(segs.s[i].d), segs.s[i].y, segs.s[i].n_out, segs.s[i].row0};
+        if (dfs::launch_gemm4(ss, xqp, xd, n_in, ncols, rows, st, rf)) {
+            if (!said) { said = true; std::fprintf(stderr, "strata dflash2: the sideways Q4_0 GEMM (STRATA_SIDE & 16)\n"); }
+            check("gemm4_side");
+            return;
+        }
+    }
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
@@ -2388,7 +2462,12 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     cudaStream_t st = (cudaStream_t) stream;
-    if (pair_scratch != nullptr && rows > 1) {
+    static const Df2Couple cp = [] { auto f = [](const char* n, float d) { const char* e = std::getenv(n); return e && e[0] ? (float) std::atof(e) : d; }; const char* g = std::getenv("STRATA_SPEC_GUMBEL");
+        return Df2Couple{g && g[0] == '1' ? f("STRATA_DF2_COUPLE_BETA", 1.6f) : 0.0f, f("STRATA_DF2_COUPLE_KAPPA", 1.0f), f("STRATA_DF2_COUPLE_TOP_P", 0.95f),
+                         {f("STRATA_DF2_CAL_A0", 0.0f), f("STRATA_DF2_CAL_A1", 0.0f)}, {f("STRATA_DF2_CAL_B0", 1.0f), f("STRATA_DF2_CAL_B1", 1.0f)}}; }();
+    // STRATA_SPEC_GUMBEL / STRATA_DF2_CAL_*: the coupled or calibrated walk is the one-block kernel's; otherwise the pair kernels when there is scratch
+    static const bool plain = cp.beta <= 0.0f && cp.a[0] == 0.0f && cp.a[1] == 0.0f && cp.b[0] == 1.0f && cp.b[1] == 1.0f;
+    if (plain && pair_scratch != nullptr && rows > 1) {
         const int nblocks = 1 + (rows - 1) * kDf2TopK;
         if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
         else launch_pdl(select_pair_kernel<false>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
@@ -2397,8 +2476,8 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
         check("select_walk");
         return;
     }
-    if (cb_q4) launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
-    else launch_pdl(select_kernel<false>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    if (cb_q4) launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, cp);
+    else launch_pdl(select_kernel<false>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, cp);
     check("select");
 }
 

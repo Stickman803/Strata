@@ -113,6 +113,16 @@ void scatter_rows_and_signal_fixed_f32(const float* src, float* dst, const int32
                                        const int32_t* d_count, int64_t cap_entries, int64_t width,
                                        int* d_blocks_finished, void* stream,
                                        uint32_t* d_flag_ptr, uint32_t flag_val);
+/// STRATA_PEER_SUM=1: the peer's rows, weighted and summed per token ON the peer before they cross its link.  For
+/// each token one of its entries (the heaviest, the "leader") carries sum_j w[j] * row[j] / w[leader] in its usual
+/// row of `dst`; the token's other peer entries get kPeerSumSkip in their row's first word and nothing else.  The
+/// primary's copy_rows_from_mapped zeroes a row that starts with that word, so its combine (w[leader] * row) adds
+/// the same sum it would have built from the separate rows.  `w` is the window's mapped routing weights.
+inline constexpr uint32_t kPeerSumSkip = 0x7fa5c0deu;   // a NaN no expert row starts with
+bool peer_sum_enabled();
+void peer_sum_rows_and_signal_f32(const float* src, float* dst, const int32_t* rows, const float* w_mapped,
+                                  const int32_t* d_count, int64_t cap_entries, int k, int64_t width,
+                                  int* d_blocks_finished, void* stream, uint32_t* d_flag_ptr, uint32_t flag_val);
 void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
                const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                unsigned long long* grp_ptr, int32_t* grp_start, int32_t* grp_count,

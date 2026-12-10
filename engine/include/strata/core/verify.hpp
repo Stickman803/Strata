@@ -32,6 +32,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #endif
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/rdna_head.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/spec/ubtree.hpp"
@@ -108,11 +109,14 @@ public:
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
     uint32_t* h_seq() const { return h_seq_; }
+    uint32_t* h_peer_flag() const { return h_peer_flag_; }
+    uint32_t* h_peer_err() const { return h_peer_err_; }
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
     float* h_ymiss() const { return h_ymiss_; }
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
+    bool peer_hybrid() const { return peer_hybrid_; }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -189,10 +193,20 @@ public:
     /// row 0 alone (before 0.1.19) left the drafted rows with unwritten histories.  Null disables the penalties
     /// entirely - the neutral run's sampling call is byte-for-byte what it was.  The engine re-uploads the rows
     /// before every window; the buffer must hold kVerifyMaxT rows and stay alive across the request.
-    void set_history(const int32_t* history, int history_len) {
+    void set_history(const int32_t* history, int history_len, const int32_t* host_history = nullptr) {
         hist_d_ = history;
-        hist_len_ = history_len;
-        if (next_) next_->set_history(history, history_len);
+        hist_len_ = history ? history_len : 0;
+        hist_h_ = history ? host_history : nullptr;
+        if (next_) next_->set_history(history, history_len, host_history);
+    }
+    bool h2_pen_ok() const {
+        return hist_d_ == nullptr ||
+               (hist_h_ != nullptr && hist_len_ > 0 && hist_len_ <= 64 &&
+                sampling_.penalty_repeat >= 1.0f && sampling_.penalty_freq >= 0.0f && sampling_.penalty_present >= 0.0f);
+    }
+    bool h2_stages_history(int T) const {
+        if (next_) return next_->h2_stages_history(T);
+        return h2_for(T) && h2_pen_ok() && sampling_.logit_bias == nullptr && !spec_measure_ && !(spec_q_ != nullptr && spec_nq_ > 0);
     }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): for the NEXT run() only, judge the
     /// window's first `n_q` drafts against the drafter's distributions `q` (host memory, n_q rows of kSpecQStride
@@ -222,6 +236,14 @@ public:
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
+    /// STRATA_DF2_AHEAD=2: `queue(stream)` puts the drafter's next round behind the window (true: it waits there), `drop` takes it back.  Empty: none.
+    void set_behind(std::function<bool(void*)> queue, std::function<void()> drop) { behind_ = std::move(queue); behind_drop_ = std::move(drop); }
+    bool behind_waits() const { return behind_waits_; }
+    void behind_keep(int n_keep);                    ///< before the ring or the drop: what the commit queued behind the round keeps
+    void behind_taken(bool riding);                  ///< the round behind the window was rung; riding: it took the bell (else its stream has drained)
+    void behind_drop() { drop_behind(); }
+    void arm();                                      ///< STRATA_ANY: after commit(), while the round runs: the next window onto the card
+    void spin_release() { if (h_spin_ != nullptr) *(volatile uint32_t*) h_spin_ = spin_at_; }   ///< the kernel that keeps the queue awake ends
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
@@ -512,6 +534,19 @@ public:
     /// STRATA_ADAPT_FETCH's admissions).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
     void set_pre_launch(std::function<bool(cudaStream_t cs, std::string& err)> f) { pre_launch_ = std::move(f); }
+    /// STRATA_RR=1 (changes the output): a token's experts are the best ones a card holds, so a window never waits for the CPU.  The map (a bit an
+    /// expert, 8 words a layer; null when off) is the caller's to fill before a launch; `f` gets a window's picks and what it went without (128 words a layer).
+    static bool route_resident();
+    /// STRATA_RR=2 (exact): the router keeps its picks, and an expert no card holds is read by the program from pinned host memory: per layer, the first expert's address and the stride
+    void set_ram_experts(std::vector<std::pair<const uint8_t*, long long>> v) { ram_experts_ = std::move(v); }
+    uint32_t* resident_map() { return route_resident() ? h_loc_ : nullptr; }
+    /// STRATA_RT=1 (with STRATA_RR=2 and --adapt-swaps 0): an expert no card holds comes over into a free slot of this card while the window that asked for it runs, and stays there.
+    /// In mapped memory: the program's residency table (expert -> slot), the free slots (a count, then up to 64) and what the window put into them, in their order (1 << 31 | layer << 8 | expert).
+    static bool read_through();
+    int32_t* rt_res() { return h_rt_res_; }
+    uint32_t* rt_free() { return h_rt_; }
+    uint32_t* rt_log() { return h_rt_ + 128; }
+    void set_routed(std::function<void(const int32_t* log, int T)> f) { routed_ = std::move(f); }
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
     void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
     bool device_hits_active() const {
@@ -663,6 +698,7 @@ private:
         return s;
     }();   ///< greedy by default; per-request via set_sampling
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
+    const int32_t* hist_h_ = nullptr;   ///< host copy of the current window's penalty-history rows (for H2 mapped staging)
     const int32_t* spec_q_ = nullptr;   ///< set_spec_q: the drafter's q rows for the next window (host)
     int spec_nq_ = 0;
     bool spec_measure_ = false;   ///< explicit per-call measure borrow
@@ -692,6 +728,32 @@ private:
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
+    strata::kernels::H2Shared *h_h2_ = nullptr, *m_h2_ = nullptr;   ///< STRATA_H2: the searched head's parameters and lists
+    mutable bool h2_stale_ = false;       ///< this window's head was searched: head_logits_ is computed when somebody reads it (ensure_full_logits)
+    bool h2_for(int T) const;             ///< a T-token window searches its head
+    std::function<bool(void*)> behind_;   ///< set_behind: called once the window's graph is on the stream, before the flush
+    std::function<void()> behind_drop_;
+    bool behind_waits_ = false;           ///< a round waits behind this window: nothing may be launched on or wait for cs_ until it was rung or dropped
+    void drop_behind();
+    // STRATA_ANY (verify.cpp): the next window waits on the card for its tokens
+    static bool any_on();
+    cudaError_t commit_launch(cudaStream_t s);
+    bool any_setup(std::string& err);
+    bool any_start(int T);
+    void disarm();
+    void zero_words();
+    cudaGraphExec_t exec_any_ = nullptr;
+    cudaStream_t cs2_ = nullptr, run_cs_ = nullptr, any_cs_ = nullptr;   ///< the second queue; where the last window ran; where the waiting one sits
+    bool armed_ = false, any_rec_ = false, any_fit_ = false;
+    int any_state_ = 0;                   ///< 1: set up, -1: off
+    uint32_t commits_ = 0;                ///< commit graphs launched so far
+    uint32_t *h_spin_ = nullptr, *m_spin_ = nullptr;   ///< [0] the ticket behind_spin waits for, [1] the count the queued commit took
+    uint32_t spin_at_ = 0;
+    bool commit_queued_ = false, commit_riding_ = false;   ///< this window's commit is on the stream already; the last commit has no event of its own
+    int keep_staged_ = -1;
+    bool self_commits(int T) const;
+    void h2_stage(int T, int64_t pos0);   ///< this request's sampling parameters, before the launch
+    void h2_check(int T, int64_t pos0);   ///< STRATA_H2_CHECK=1: the picks and lists against the full head's
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -889,6 +951,7 @@ private:
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    bool log_dirty_ = false;   // kept tokens sit in the GDN layers' logs (rdna_prog2), not yet in their states
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
 #ifdef STRATA_WITH_LOOP
@@ -909,11 +972,20 @@ private:
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     std::function<bool(cudaStream_t, std::string&)> pre_launch_;   // set_pre_launch
+    std::vector<std::pair<const uint8_t*, long long>> ram_experts_;   // set_ram_experts
+    std::function<void(const int32_t*, int)> routed_;             // set_routed
+    uint32_t* h_loc_ = nullptr; uint32_t* m_loc_ = nullptr; int32_t* h_hlog_ = nullptr; int32_t* m_hlog_ = nullptr;
+    int32_t *h_rt_res_ = nullptr, *m_rt_res_ = nullptr; uint32_t *h_rt_ = nullptr, *m_rt_ = nullptr;   // read_through
     int groups_[strata::kernels::kVerifyLongT + 1] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    bool peer_hybrid_ = false;
+    uint32_t* h_peer_flag_ = nullptr; uint32_t* m_peer_flag_ = nullptr;
+    uint32_t* h_peer_err_ = nullptr;  uint32_t* m_peer_err_ = nullptr;
+    int peer_retries_ = 0;                ///< this window's re-runs after a hybrid peer wait gave up
+    double probe_ms_[2] = {0, 0};         ///< STRATA_PEER_PROBE: the graph launches, the final syncs
 
     // device
     void* arena_ = nullptr;

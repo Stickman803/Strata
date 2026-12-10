@@ -106,6 +106,7 @@ struct WeightRef {
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
+    int hc_k = 0;   ///< STRATA_KD: `data` holds Q5_K (13) or Q4_K (12) blocks instead, no scales beside them
 };
 
 struct LoadReport {

@@ -6,6 +6,7 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/kernels/rdna_gemm.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -7382,6 +7383,7 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
+    if (rdna_gemm_bits() & 4) { rdna_expert_quantize(x, n_rows, n_cols, y, stream); return; }
     if (n_cols % 32 != 0) { std::fprintf(stderr, "native_expert_i8_quantize: %lld columns\n", (long long) n_cols); std::exit(1); }
     i8_quantize_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("native_expert_i8_quantize");
@@ -7409,6 +7411,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (rdna_experts(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries, x_q8_1, scratch, out, stream)) return;   // STRATA_RG & 4 (RDNA2): the same rows from rdna_gemm.cu
     if (!native_expert_i8_supported(L)) {
         std::fprintf(stderr, "native_expert_i8: gate/up type %d, down type %d at %lld x %lld is not covered\n", L.gu_type, L.d_type,
                      (long long) L.n_embd, (long long) L.n_ff);
@@ -7643,6 +7646,9 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #include "moe_tc_kq_w64.cuh"
 #endif
 
+bool rdna_side_experts(int64_t n_embd, int64_t n_ff, size_t gu_row, size_t d_row, size_t up_off, size_t down_off, const unsigned long long* grp_ptr,
+                       const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                       const void* xq, void* hq, float* out, void* stream);
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -7695,6 +7701,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
+    if (L.gu_type == 23 && L.d_type == 12 && L.had_block == 0 && !L.gu_nib && L.tail_off == 0 && g_exp_phase == 0 &&   // STRATA_SIDE & 2
+        rdna_side_experts(L.n_embd, L.n_ff, L.gu_row, L.d_row, L.up_off, L.down_off, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, X, hq, out, stream)) {
+        check("native_expert_grouped (side)");
+        return;
+    }
 #if !STRATA_EXPERT_NIBBLE_BUILT
     if (L.gu_nib) {   // STRATA_EXPERT_NIBBLE's slots: the switch is refused at start in a build without the kernels
         std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up slots are not built into this engine\n");

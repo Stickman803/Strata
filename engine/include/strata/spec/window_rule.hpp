@@ -24,6 +24,7 @@ struct WindowRuleIn {
     int start = 1;               ///< the width before any rule (CLI: cap; serve: cap with the MTP, 1 without)
     double spec_min_p = 0.0;     ///< --spec-min-p: stop at the first draft whose probability is below it (0: off)
     double draft_conf = 0.0;     ///< --draft-conf: DFlash2's window ends where the product of the probabilities falls below it (0: off)
+    double hit_rate = -1.0;      ///< rolling GPU expert cache hit rate [0,1] for STRATA_DF2_MOE_ADAPT (-1 = unknown)
     const float* dprob = nullptr;   ///< the drafts' probabilities, dprob[j] for draft j (the row j + 1 of the window)
 };
 
@@ -78,10 +79,51 @@ inline int choose_window(const WindowRuleIn& in) {
         T = 1;
         while (T < in.cap && in.dprob[T - 1] >= (float) in.spec_min_p) ++T;
     }
-    if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence: every draft so far holds
-        T = 1;
-        double chain = 1.0;
-        while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
+    if (in.df2_active && in.dprob != nullptr && in.cap > 1) {
+        static const bool moe_adapt = [] {
+            const char* e = std::getenv("STRATA_DF2_MOE_ADAPT");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (moe_adapt) {
+            static const double c_gpu = [] {
+                const char* e = std::getenv("STRATA_DF2_MOE_CGPU");
+                return (e != nullptr && e[0] != '\0') ? std::max(0.0, std::atof(e)) : 0.015;
+            }();
+            static const double c_miss = [] {
+                const char* e = std::getenv("STRATA_DF2_MOE_CMISS");
+                return (e != nullptr && e[0] != '\0') ? std::max(0.0, std::atof(e)) : 0.035;
+            }();
+            static const double e_eff = [] {
+                const char* e = std::getenv("STRATA_DF2_MOE_EEFF");
+                return (e != nullptr && e[0] != '\0') ? std::max(16.0, std::atof(e)) : 64.0;
+            }();
+            const double h = (in.hit_rate >= 0.0 && in.hit_rate <= 1.0) ? in.hit_rate : 0.85;
+            const double miss_frac = 1.0 - h;
+            const double q = 1.0 - 8.0 / e_eff;
+            double best_score = 1.0;
+            int best_T = 1;
+            double chain = 1.0;
+            double e_acc = 1.0;
+            double q_pow = q;   // q^1
+            for (int t = 2; t <= in.cap; ++t) {
+                chain *= (double) in.dprob[t - 2];
+                e_acc += chain;
+                q_pow *= q;     // q^t
+                const double extra_uniq = e_eff * (1.0 - q_pow) - 8.0;
+                const double cost = 1.0 + c_gpu * (double) (t - 1) + c_miss * miss_frac * extra_uniq;
+                const double score = e_acc / cost;
+                if (score > best_score) {
+                    best_score = score;
+                    best_T = t;
+                }
+            }
+            return best_T;
+        }
+        if (in.draft_conf > 0.0) {   // DFlash2's own confidence: every draft so far holds
+            T = 1;
+            double chain = 1.0;
+            while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
+        }
     }
     return T;
 }

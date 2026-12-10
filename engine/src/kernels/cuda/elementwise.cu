@@ -237,7 +237,8 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
-                                             const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
+                                             const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0,
+                                             int peer_sum = 0) {
     const int row = blockIdx.x;
     __shared__ int hit;
     if (threadIdx.x == 0) {
@@ -248,6 +249,8 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
         int h = 0;
         const int c = *count;
         for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+        // STRATA_PEER_SUM: a peer entry whose value rides in its token's leader row
+        if (!h && peer_sum) h = *(const volatile uint32_t*) (src + (int64_t) row * row4) == kPeerSumSkip;
         hit = h;
     }
     __syncthreads();
@@ -300,6 +303,69 @@ __global__ void scatter_rows_and_signal_fixed_kernel(
         const float4* s = src + r * w4;
         float4* d = dst + (int64_t) rows[r] * w4;
         for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
+    }
+    if (flag_ptr != nullptr) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            if (atomicAdd(d_blocks_finished, 1) == (int) gridDim.x - 1) {
+                *d_blocks_finished = 0;
+                __threadfence_system();
+                *flag_ptr = flag_val;
+                __threadfence_system();
+            }
+        }
+    }
+}
+
+// STRATA_PEER_SUM (see elementwise.hpp).  One block per plan entry, as the scatter it replaces.  The window's weights
+// sit in mapped host memory: every thread fetches one (a parallel round of link reads, not a serial scan), then
+// thread 0 picks this entry's token mates out of the plan.  A leader block writes one finished row; any other block
+// writes 4 bytes.  The link carries T rows a layer instead of one row per routed expert.
+__global__ void __launch_bounds__(128) peer_sum_rows_and_signal_kernel(
+    const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows, const volatile float* w,
+    const int32_t* __restrict__ d_count, int k, int64_t w4, int* __restrict__ d_blocks_finished,
+    uint32_t* __restrict__ flag_ptr, uint32_t flag_val) {
+    const int r = blockIdx.x;
+    const int total = min(*d_count, 256);
+    __shared__ float s_wall[256];
+    __shared__ float s_c[16];
+    __shared__ int s_j[16];
+    __shared__ int s_n, s_lead;
+    if (r < total) {
+        for (int j = threadIdx.x; j < total; j += blockDim.x) s_wall[j] = w[rows[j]];
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const int tok = rows[r] / k;
+            int n = 0, best = r;
+            float wb = -1.0f;
+            for (int j = 0; j < total; ++j) {
+                if (rows[j] / k != tok) continue;
+                const float a = fabsf(s_wall[j]);
+                if (a > wb) { wb = a; best = j; }   // ties: the first in plan order, the same in every block
+                if (n < 16) { s_j[n] = j; s_c[n] = s_wall[j]; ++n; }
+            }
+            const float inv = wb > 0.0f ? 1.0f / s_wall[best] : 0.0f;
+            for (int q = 0; q < n; ++q) s_c[q] *= inv;
+            s_n = n;
+            s_lead = best == r;
+        }
+        __syncthreads();
+        float4* d = dst + (int64_t) rows[r] * w4;
+        if (s_lead) {
+            const int n = s_n;
+            for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) {
+                float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int q = 0; q < n; ++q) {
+                    const float4 v = src[(int64_t) s_j[q] * w4 + i];
+                    const float c = s_c[q];
+                    a.x += c * v.x; a.y += c * v.y; a.z += c * v.z; a.w += c * v.w;
+                }
+                d[i] = a;
+            }
+        } else if (threadIdx.x == 0) {
+            *(volatile uint32_t*) d = kPeerSumSkip;
+        }
     }
     if (flag_ptr != nullptr) {
         __syncthreads();
@@ -459,6 +525,22 @@ void scatter_rows_and_signal_fixed_f32(const float* src, float* dst, const int32
     scatter_rows_and_signal_fixed_kernel<<<(unsigned) cap_entries, 128, 0, (cudaStream_t) stream>>>(
         (const float4*) src, (float4*) dst, rows, d_count, width / 4, d_blocks_finished, d_flag_ptr, flag_val);
 }
+bool peer_sum_enabled() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PEER_SUM"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+void peer_sum_rows_and_signal_f32(const float* src, float* dst, const int32_t* rows, const float* w_mapped,
+                                  const int32_t* d_count, int64_t cap_entries, int k, int64_t width,
+                                  int* d_blocks_finished, void* stream, uint32_t* d_flag_ptr, uint32_t flag_val) {
+    if (cap_entries <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0 || cap_entries > 256 || k < 1 || k > 16) {
+        std::fprintf(stderr, "peer_sum_rows_and_signal_f32: alignment or size error\n");
+        std::exit(1);
+    }
+    peer_sum_rows_and_signal_kernel<<<(unsigned) cap_entries, 128, 0, (cudaStream_t) stream>>>(
+        (const float4*) src, (float4*) dst, rows, (const volatile float*) w_mapped, d_count, k, width / 4,
+        d_blocks_finished, d_flag_ptr, flag_val);
+}
 void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
                const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                unsigned long long* grp_ptr, int32_t* grp_start, int32_t* grp_count,
@@ -484,7 +566,8 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
         std::exit(1);
     }
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
-                                                                                  width / 4, hit_rows, count);
+                                                                                  width / 4, hit_rows, count, nullptr, 0,
+                                                                                  peer_sum_enabled() ? 1 : 0);
 }
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
@@ -494,7 +577,8 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
         std::exit(1);
     }
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
-        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
+        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value,
+        peer_sum_enabled() ? 1 : 0);
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;

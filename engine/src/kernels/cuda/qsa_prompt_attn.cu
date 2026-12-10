@@ -11,6 +11,7 @@
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/rdna_gemm.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 
@@ -3769,6 +3770,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                 return launch_wmma_halo_kv<0>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
         }
     }
+    if (rdna_prompt_attn(q, pools, ids, steps, cap, s, attn, n_q, stream)) return true;   // STRATA_RG & 8 (RDNA2, the leap engine's int8 prompt attention) first
     if (n_q >= 16 && qsa_prompt_attn_rx6700_batch(q, pools, ids, steps, cap, s, attn, n_q, stream))
         return true;
     return false;
