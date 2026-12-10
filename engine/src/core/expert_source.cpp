@@ -5548,7 +5548,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
-    if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+    const bool peer_hybrid = (d.peer != nullptr && d.peer->autonomous() && d.peer->hybrid());
+    if (!peer_hybrid && d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
@@ -5785,7 +5786,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
     bool any_cpu = false;
     bool any_tail = false;
+    static const bool cpu_zero = [] { const char* e = std::getenv("STRATA_CPU_ZERO"); return e && e[0] == '1'; }();   // an experiment: what no card holds contributes nothing
     for (int64_t i = 0; i < n; ++i) {
+        if (cpu_zero && kind[i] == -1) kind[i] = -2;
         if (kind[i] == -1) any_cpu = true;        // -2: skipped (STRATA_ROUTE_TAIL_SKIP), host zeroes row below
         else if (kind[i] == -2) any_tail = true;
     }

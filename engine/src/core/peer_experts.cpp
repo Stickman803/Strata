@@ -7,12 +7,17 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/quantize_act.hpp"
+#include "strata/kernels/rdna_prog.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -156,9 +161,92 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 
 }  // namespace
 
+struct PeerExperts::WindowWorker {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> busy{false};
+    bool quit = false;
+    int par = 0, T = 0, k = 0, G = 1;
+    int64_t lb = 0, le = 0;
+    uint32_t want = 0;
+    std::thread th;
+};
+
+bool PeerExperts::begin_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G) {
+    // STRATA_TEST_PEER_DROP=N (test hook): the N-th window is never queued on the peer, as if the card had stalled
+    static const int64_t drop = [] { const char* e = std::getenv("STRATA_TEST_PEER_DROP"); return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0; }();
+    static int64_t calls = 0;
+    if (drop > 0 && ++calls == drop) return true;
+    static const bool async = [] { const char* e = std::getenv("STRATA_PEER_ASYNC_LAUNCH"); return e != nullptr && std::atoi(e) != 0; }();
+    if (!async || !hybrid_) return launch_window(par, lb, le, T, k, want_flag_start, G);
+    join_window();
+    if (worker_ == nullptr) {
+        worker_ = new WindowWorker;
+        WindowWorker* w = worker_;
+        w->th = std::thread([this, w] {
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(w->mu);
+                    w->cv.wait(lk, [w] { return w->quit || w->busy.load(std::memory_order_acquire); });
+                    if (w->quit) return;
+                }
+                if (!launch_window(w->par, w->lb, w->le, w->T, w->k, w->want, w->G))
+                    std::fprintf(stderr, "strata peer: the helper thread could not queue a window\n");
+                w->busy.store(false, std::memory_order_release);
+            }
+        });
+    }
+    {
+        std::lock_guard<std::mutex> lk(worker_->mu);
+        worker_->par = par; worker_->lb = lb; worker_->le = le; worker_->T = T; worker_->k = k;
+        worker_->want = want_flag_start; worker_->G = G;
+        worker_->busy.store(true, std::memory_order_release);
+    }
+    worker_->cv.notify_one();
+    return true;
+}
+
+void PeerExperts::join_window() {
+    if (worker_ == nullptr) return;
+    while (worker_->busy.load(std::memory_order_acquire)) std::this_thread::yield();
+}
+
+bool PeerExperts::drain(int timeout_ms) {
+    if (device_ < 0) return true;
+    join_window();
+    On on(device_);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const cudaError_t q = cudaStreamQuery(stream_);
+        if (q == cudaSuccess) return true;
+        if (q != cudaErrorNotReady) return false;
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(timeout_ms)) return false;
+        (void) cudaStreamQuery(refill_);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+bool PeerExperts::bind_window_error(int par, uint32_t* h_err) {
+    if (device_ < 0 || par < 0 || par >= 2 || h_err == nullptr) return false;
+    On on(device_);
+    if (cudaHostGetDevicePointer((void**) &d_win_err_[par], (void*) h_err, 0) == cudaSuccess) return true;
+    (void) cudaGetLastError();
+    d_win_err_[par] = nullptr;
+    return false;
+}
+
 PeerExperts::~PeerExperts() { close(); }
 
 void PeerExperts::close() {
+    if (worker_ != nullptr) {
+        join_window();
+        { std::lock_guard<std::mutex> lk(worker_->mu); worker_->quit = true; }
+        worker_->cv.notify_one();
+        worker_->th.join();
+        delete worker_;
+        worker_ = nullptr;
+    }
+    d_win_err_[0] = d_win_err_[1] = nullptr;
     if (device_ < 0) return;
     {
         On on(device_);
@@ -213,6 +301,7 @@ void PeerExperts::close() {
     d_target_flag_ = nullptr;
     signaled_target_flag_ = false;
     autonomous_ = false;
+    hybrid_ = false;
     seq_ = 0;
     stream_ = refill_ = nullptr;
     refill_ev_ = nullptr;
@@ -364,6 +453,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         }
     } else {
         autonomous_ = false;
+    hybrid_ = false;
     }
     if (auto_env) {
         std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS requested: buffers %s (p2p=%d, direct=%d); the main card and the experts decide below\n",
@@ -415,6 +505,21 @@ bool PeerExperts::bind_verifier_buffers(int par, volatile uint32_t* h_seq, volat
     return true;
 }
 
+bool PeerExperts::bind_verifier_weights(int par, const float* h_w) {
+    if (device_ < 0 || par < 0 || par >= 2 || h_w == nullptr) return false;
+    if (h_w_bound_[par] == h_w) return d_m_w_[par] != nullptr;
+    On on(device_);
+    h_w_bound_[par] = h_w;
+    if (cudaHostGetDevicePointer((void**) &d_m_w_[par], (void*) h_w, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        d_m_w_[par] = nullptr;
+        std::fprintf(stderr, "strata peer: the routing weights did not map on the peer (par=%d): STRATA_PEER_SUM stays off\n", par);
+        return false;
+    }
+    std::fprintf(stderr, "strata peer: on-card weighted sum armed (STRATA_PEER_SUM, par=%d): one row per token crosses the link\n", par);
+    return true;
+}
+
 bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G) {
     if (device_ < 0 || par < 0 || par >= 2 || !autonomous_) return false;
     uint32_t* const d_seq = d_seq_[par];
@@ -425,12 +530,54 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
     if (!d_seq || !d_flag || !d_x_m || !d_ids_m || !d_ymiss_m || !d_plans_ || !d_res_peer_) return false;
 
     if (G < 1) G = 1;
+    struct WinTimer {
+        PeerExperts& p;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~WinTimer() { p.ms_window += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++p.n_window; }
+    } win_timer{*this};
+    // STRATA_PEER_FLUSH_EVERY=N: hand the queue to the card after the first layer and every N layers (0: once, at the end)
+    static const int flush_every = [] { const char* e = std::getenv("STRATA_PEER_FLUSH_EVERY"); return e != nullptr ? std::atoi(e) : 0; }();
+    static const bool full_cap = [] { const char* e = std::getenv("STRATA_PEER_FULL_CAP"); return e != nullptr && std::atoi(e) != 0; }();
+    // STRATA_PEER_SCATTER_CUT=N (2, 4, 8...): CRUDE PROBE, wrong answers.  Only the first 1/N of each row crosses
+    // the link: what the wait for the peer would be if its traffic were N times smaller.
+    static const int scatter_cut = [] { const char* e = std::getenv("STRATA_PEER_SCATTER_CUT"); const int v = e != nullptr ? std::atoi(e) : 1;
+                                        return v >= 1 && (v & (v - 1)) == 0 && v <= 128 ? v : 1; }();
+    const float* const d_w_m = strata::kernels::peer_sum_enabled() ? d_m_w_[par] : nullptr;
     On on(device_);
     const cudaStream_t s = stream_;
     // the residency table follows the swaps' copies on refill_: this window's plan kernels read it only after the upload landed
     if (res_ev_pending_ && res_ev_ != nullptr) { cudaStreamWaitEvent(s, res_ev_, 0); res_ev_pending_ = false; }
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native) return false;
+
+    // STRATA_PEER_PROG (1: on, + 2: q8_1 activations in, + 4: half-float rows out): one resident program instead of six kernels a layer
+    static const int prog_env = [] { const char* e = std::getenv("STRATA_PEER_PROG"); return e != nullptr ? std::atoi(e) : 0; }();
+    if ((prog_env & 1) && hybrid_ && G == 1 && T <= 8 && k == 8 && d_w_m != nullptr && d_win_err_[par] != nullptr && want_flag_start == 1) {
+        if (prog_[par] == nullptr) {
+            std::vector<strata::kernels::PeerProgLayer> pl;
+            for (int64_t l = lb; l < le; ++l) {
+                const auto& f = lay.fmt[(size_t) l];
+                if (f.had_gu || f.had_d || f.gu_type != 23 || f.d_type != 12 || f.n_embd != 2048 || f.n_ff != 512) { pl.clear(); break; }
+                const auto X = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                strata::kernels::PeerProgLayer p{};
+                p.res = d_res_peer_ + (size_t) l * (size_t) n_expert_; p.base = cache_.device_slot(0); p.slot_off = (const unsigned long long*) d_slot_off_peer_; p.blob = (long long) lay.blob_bytes(l);
+                p.up_off = (long long) X.up_off; p.down_off = (long long) X.down_off; p.hx = d_x_m; p.hxq = (prog_env & 2) && q8_off_[par] > 0 ? d_x_m + q8_off_[par] : nullptr; p.hids = d_ids_m; p.hw = d_w_m;
+                p.seq = d_seq; p.ymiss = d_ymiss_m; p.flag = d_flag; p.herr = d_win_err_[par]; p.ring = want_flag_start + (uint32_t) (l - lb);
+                pl.push_back(p);
+            }
+            static const int hot_n = [] { const char* e = std::getenv("STRATA_PEER_PF"); const int v = e != nullptr ? std::atoi(e) : 0; return v < 0 ? 0 : v > 32 ? 32 : v; }();   // the likely experts a layer the card reads ahead while it waits
+            if (hot_n > 0 && h_hot_ == nullptr) {
+                if (cudaHostAlloc((void**) &h_hot_, (size_t) le * 64, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**) &d_hot_, h_hot_, 0) != cudaSuccess) { h_hot_ = nullptr; d_hot_ = nullptr; }
+                else { std::memset(h_hot_, 0, (size_t) le * 64); hot_n_ = hot_n; std::fprintf(stderr, "strata peer: reads %d likely experts a layer ahead into its cache (STRATA_PEER_PF)\n", hot_n); }
+            }
+            for (size_t i = 0; i < pl.size() && d_hot_ != nullptr; ++i) pl[i].hot = d_hot_ + ((size_t) lb + i) * 16;
+            if (!pl.empty()) prog_[par] = strata::kernels::peer_prog_alloc(pl.data(), (int) pl.size(), (prog_env & 4) != 0);
+            if (prog_[par] == nullptr) { std::fprintf(stderr, "strata peer: STRATA_PEER_PROG: the program could not be set up\n"); return false; }
+        }
+        strata::kernels::peer_prog_launch(prog_[par], T, s);
+        (void) cudaStreamQuery(s);
+        return true;
+    }
 
     // nothing is queued for a window the plan cannot hold: a refusal half way would leave the peer's wait kernels spinning
     if ((int64_t) (G == 2 ? (T + 1) / 2 : T) * k > kPeerPlanCap || (int64_t) (G == 2 ? (T + 1) / 2 : T) * k > CAP) return false;
@@ -447,7 +594,10 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
 
         const auto& f = lay.fmt[(size_t) l];
 
-        strata::kernels::wait_flag_ge(d_seq, want, s);
+        if (hybrid_ && d_win_err_[par] != nullptr)   // a doorbell that never comes marks the window: its rows are not used
+            strata::kernels::wait_handoff(d_seq, want, d_win_err_[par], 1200000000ull, s);
+        else
+            strata::kernels::wait_flag_ge(d_seq, want, s);
 
         PeerPlanDevice* pl = d_plans_ + (step % 256);
         strata::kernels::peer_plan(
@@ -468,22 +618,34 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(
-            L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,
-            CAP, CAP, d_q8_, d_scratch_, d_out_, s
+            L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,   // sized by the window's entries: CAP launched mostly empty groups
+            full_cap ? CAP : n_entries, full_cap ? CAP : n_entries, d_q8_, d_scratch_, d_out_, s
         );
 
-        strata::kernels::scatter_rows_and_signal_fixed_f32(
-            d_out_, d_ymiss_m + (size_t) tb * k * H, pl->out_row, pl->count + 1, (int) n_entries, H,
-            d_blocks_finished_arr_ + (step % 256), s, d_flag, want
-        );
+        if (d_w_m != nullptr && k <= 16)
+            strata::kernels::peer_sum_rows_and_signal_f32(
+                d_out_, d_ymiss_m + (size_t) tb * k * H, pl->out_row, d_w_m + (size_t) tb * k, pl->count + 1,
+                (int) n_entries, k, H, d_blocks_finished_arr_ + (step % 256), s, d_flag, want
+            );
+        else
+            strata::kernels::scatter_rows_and_signal_fixed_f32(
+                d_out_, d_ymiss_m + (size_t) tb * k * H, pl->out_row, pl->count + 1, (int) n_entries, H / scatter_cut,
+                d_blocks_finished_arr_ + (step % 256), s, d_flag, want
+            );
+        if (flush_every > 0 && step % flush_every == 0) (void) cudaStreamQuery(s);
     }
+    // Windows WDDM batches queued stream work until a driver call flushes it (#2188):
+    // kick the peer GPU's autonomous window now.
+    (void) cudaStreamQuery(s);
     return true;
 }
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out, uint32_t want_flag) {
     if (autonomous_) {
-        signaled_target_flag_ = true;
+        // Hybrid autonomous peer: peer GPU raises its dedicated h_peer_flag_ in launch_window(),
+        // while the host CPU pool computes uncovered experts and raises h_flag_.
+        signaled_target_flag_ = !hybrid_;
         launched_direct_ = true;
         return true;
     }
@@ -571,6 +733,9 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         launched_direct_ = true;
         if (flag_target != nullptr) {
             signaled_target_flag_ = true;
+            // Windows WDDM batches queued stream work until a driver call flushes it (#2188):
+            // finish() returns immediately when signaled_target_flag_ is set, so kick the peer queue now.
+            (void) cudaStreamQuery(s);
         }
         return true;
     }
@@ -718,15 +883,18 @@ void PeerExperts::upload_device_table() {
     cudaMemcpyAsync(d_res_peer_, h_res_pin_, res_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, refill_);
     cudaEventRecord(res_ev_, refill_);   // after the swaps' blob copies (queued earlier on refill_): a window that waits on it sees them landed
     res_ev_pending_ = true;
+    (void) cudaStreamQuery(refill_);   // WDDM: the peer's window waits on this event, so the upload must not sit in an unflushed batch
 }
 
 void PeerExperts::flip_pending() {
+    join_window();
     for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
     upload_device_table();   // (STRATA_ADAPT_OVERLAP: the host table flips now; the device table must follow, not wait for apply_pending)
 }
 
 void PeerExperts::apply_pending(bool wait) {
     if (pending_.empty()) return;
+    join_window();
     {
         On on(device_);
         if (wait) cudaEventSynchronize(refill_ev_);

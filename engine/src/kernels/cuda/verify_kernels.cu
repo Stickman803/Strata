@@ -1273,6 +1273,7 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
+    if (h == nullptr) { check("gdn_commit_layers"); return true; }   // the conv history alone (STRATA_SIDE & 128 keeps the state's updates in a log)
     gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
         n_keep);
@@ -1449,8 +1450,10 @@ __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t valu
     if (timeout_ns == 0ull || timeout_ns > kWddmCapNs) timeout_ns = kWddmCapNs;
 #endif
     const unsigned long long t0 = timeout_ns ? strata_now_ns() : 0ull;
+    uint32_t iter = 0;
     while (*flag < value) {
         strata_spin_pause();
+        if ((++iter & 1023u) == 0u && *(volatile uint32_t*) err != 0u) return;   // the window already failed: no second timeout per layer
         if (timeout_ns && strata_now_ns() - t0 > timeout_ns) {
             *(volatile uint32_t*) err = 1u;
             __threadfence_system();

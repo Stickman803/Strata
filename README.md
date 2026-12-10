@@ -1,3 +1,5 @@
+> **This is the `rdna2-leap` branch, a research fork of Strata for AMD RDNA2 cards** (RX 6700 XT + RX 6600, Qwen4-35B-A3B: about 94 to 328 tok/s decode, 1,250 to 2,163 tok/s prompt reading). What it adds and how to run it: [docs/RDNA2_LEAP.md](docs/RDNA2_LEAP.md). What we learned: [docs/RDNA2_LESSONS.md](docs/RDNA2_LESSONS.md). The upstream project is [Niko1221/Strata](https://github.com/Niko1221/Strata).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
@@ -250,4 +252,3 @@ All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
 <sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
 
 **Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-

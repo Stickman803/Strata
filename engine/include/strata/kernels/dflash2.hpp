@@ -44,7 +44,8 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 /// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
 /// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
+                   int n_q_heads = kDf2Kv * kDf2Gqa, int n_kv_heads = kDf2Kv);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -66,6 +67,37 @@ void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
+/// STRATA_SIDE & 64 (HIP, gfx103x): the round's context update and block layers as ONE resident program (rdna_side_dfprog.cuh), for the
+/// pack shape it is written for: hidden 2048, inter 6144, 16 query / 2 K/V heads, conv group 16, 5 layers and taps, tiled Q4_0 matrices.
+/// Phases 0..kDf2ProgCtxLast are the context update (quantize the taps, fc, norm, per layer K/V + ring write), the rest the block (the input norm, then
+/// 14 stages a layer); what stays outside is the rope tables and the embedding before, the head, the top-k and the selector after.
+struct Df2ProgLayer {   // one layer's device pointers (the layout of side::dp::LW)
+    const void *akp, *mkp, *q, *k, *v, *o, *gate, *up, *down;
+    const float *base_a, *base_m, *g_post, *g_next, *gq, *gk;
+    float *kring, *vring, *xn_next;
+};
+struct Df2Prog {
+    void* state;                        ///< df2_prog_alloc
+    const float* taps; int n;           ///< the context rows
+    int8_t* xqc; float* xdc; const void* fc; float* fcy; const float* g_hidden; float *kc, *vc;
+    const int32_t* pos_ctx; const float* rt_ctx; int64_t* tag; const int32_t* epoch; int ring_slots;
+    float *h, *xn; int8_t* xqp; float* xdp; float* dyn; float *q, *k, *v, *qn, *kblk, *o, *gate, *up, *mlp, *part;
+    const float* rt_blk; const int32_t* anchor_pos; int window; const float* g_in0; float eps;
+    const int32_t* np;                  ///< null, or where the program reads n on the device (negative there: no round), so one graph serves every row count
+    int32_t* seen;                      ///< null, or a host-mapped word the second program sets once all its groups are on the card
+};
+constexpr int kDf2ProgCtxLast = 12, kDf2ProgLast = 83;
+bool df2_prog_on();                                                  ///< STRATA_SIDE & 64 and the current device is a gfx103x
+void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, const void* head, size_t head_bytes, const float* g_in0);      ///< the layer table and the phase counters on the current device (nullptr: refused)
+void df2_prog_free(void* state);
+bool df2_prog_two(const void* state);                                ///< STRATA_DQ: the second program is there
+void df2_prog_fresh(void* state, const int32_t* pos, int n, void* stream);  ///< STRATA_DQ: somebody else has written ring rows (the n at pos; pos null: any), so the second program converts them again
+unsigned df2_prog_error(void* state);                                ///< nonzero: a group gave up at a gate (0x100 + phase); blocking
+void df2_prog(const Df2Prog& p, int first, int last, void* stream);  ///< phases first..last: the counters' reset and the program, two launches
+/// STRATA_DF2_AHEAD: the first node of a round submitted before the host knows it.  Thread 0 polls *bell (host-mapped) until it is nonzero or
+/// timeout_ms have passed, then src[0..n) is copied to dst (copy_i32_from_mapped) and *ack (host-mapped) is set: 1 the bell was taken, 2 the wait
+/// gave up, and then dst[n_slot] is -1 so the round behind it does nothing.
+void df2_wait_meta(const int32_t* bell, int32_t* ack, int32_t* dst, const int32_t* src, int n, int n_slot, unsigned timeout_ms, void* stream);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.

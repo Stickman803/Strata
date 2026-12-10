@@ -12,6 +12,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
+#include "strata/core/fake_bits.hpp"
 #include <cstdlib>
 #include <cstring>
 
@@ -630,7 +631,9 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     if (todo.empty()) return true;
     auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     uint64_t total = 0;
-    for (const WeightRef* w : todo) total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
+    std::map<const WeightRef*, std::vector<uint8_t>> kd;   // STRATA_KD=<folder>: Q5_K / Q4_K blocks stand in
+    for (auto& [n, v] : table_) for (WeightRef* w : todo) if (&v == w) { int ty = 0; std::vector<uint8_t> k = fake::kfile("STRATA_KD", n, (size_t) w->elements, ty); if (!k.empty()) { w->hc_k = ty; kd[w] = std::move(k); } }
+    for (const WeightRef* w : todo) total += kd.count(w) ? al(kd[w].size()) : al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
     uint8_t* dev = nullptr;
     if (cudaMalloc((void**) &dev, total) != cudaSuccess) { err = "STRATA_HC_REQ8: cudaMalloc failed"; return false; }
     std::vector<float> src;
@@ -638,6 +641,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     std::vector<float> sc;
     uint64_t at = 0;
     for (WeightRef* w : todo) {
+        if (kd.count(w)) { const std::vector<uint8_t>& k = kd[w]; if (cudaMemcpy(dev + at, k.data(), k.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "STRATA_KD: upload failed"; return false; } w->data = dev + at; w->resident = true; w->bytes = k.size(); at += al(k.size()); continue; }
         const char* fn = file_name(w->file_id);
         const std::string path = pack_dir + "/" + (fn ? fn : "?");
         std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -661,6 +665,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         }
         std::fclose(f);
         if (!ok) { err = "STRATA_HC_REQ8: cannot read the source bytes"; return false; }
+        for (auto& [n, v] : table_) if (&v == w) fake::floats(n, src.data(), src.size());   // STRATA_FAKE (research)
         const size_t nb = src.size() / 32;
         q.resize(src.size());
         sc.resize(nb);

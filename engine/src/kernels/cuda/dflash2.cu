@@ -5,6 +5,9 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "s26_tsum.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "rdna_side_df.cuh"   // STRATA_SIDE & 16: the drafter's Q4_0 matrices, sideways
+#endif
 
 #if !defined(__HIPCC__)
 #include <cuda_bf16.h>
@@ -20,11 +23,17 @@
 #include <string>
 
 namespace strata::kernels {
+bool rdna_side_on_bit(int bit);   // rdna_mmvq.cu
 namespace {
 
 constexpr int HD = kDf2Hd;
 int g_gemm_variant = 0;   // bench only (df2_gemm_variant)
 int g_attn_variant = 0;   // bench only (df2_attention_variant)
+// The RadixArk Qwen4-35B drafter (16 heads, 2 K/V) was trained with is_causal = true: a block row sees the block rows up to itself.  STRATA_DF2_ATTN_MODE=causal|noncausal overrides.
+bool df2_causal(int n_q_heads, int n_kv_heads) {
+    static const int mode = [] { const char* e = std::getenv("STRATA_DF2_ATTN_MODE"); return !e ? 0 : e[0] == 'c' ? 1 : 2; }();
+    return mode == 0 ? (n_q_heads == 16 && n_kv_heads == 2) : mode == 1;
+}
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -189,21 +198,23 @@ constexpr int PS = 36;    // stride of the transposed probabilities P[key][query
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
-                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
+                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int n_q_heads, int n_kv_heads) {
     __shared__ __align__(16) float Qs[32 * AS];
     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
     __shared__ float Sc[32 * 33];
     __shared__ float m_s[32], l_s[32], corr_s[32];
     __shared__ unsigned char kvalid[32];   // key t of the tile holds the context row it should (ring tags, serve: a ring left by another conversation)
-    const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
+    const int n_q_groups = n_q_heads >> 2;
+    const int q_groups_per_kv = (n_q_heads / n_kv_heads) >> 2;
+    const int qblk = blockIdx.x, kvh = qblk / q_groups_per_kv, chunk = blockIdx.y, tid = threadIdx.x;
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
     const int nkeys = nctx + kDf2Rows;
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
-    float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
+    float* const pbase = part + (((size_t) chunk * n_q_groups + qblk) * 32) * 130;
     if (k_begin >= nkeys) {
         for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
         return;
@@ -212,7 +223,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, g = a & 3;
-        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_q_heads + qblk * 4 + g) * HD + d4 * 4);
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
         *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
     }
@@ -231,7 +242,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * n_kv_heads + kvh) * HD + d4 * 4);
             reg[u] = v;
         }
     };
@@ -279,6 +290,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
                 for (int j = 0; j < 4; ++j) {
                     const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
                     bool ok = k < nkeys;
+                    if (ok && k >= nctx && (variant & 4)) ok = k - nctx <= row;   // causal inside the block
                     if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];   // s + row - j < window, and the slot holds that row
                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
                 }
@@ -805,22 +817,22 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 }
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
-__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
-    const int a = blockIdx.x;                      // kvh * 32 + qi
-    const int kvh = a >> 5, qi = a & 31, d = threadIdx.x;
+__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int n_q_heads) {
+    const int n_q_groups = n_q_heads >> 2;
+    const int a = blockIdx.x;                      // qblk * 32 + qi
+    const int qblk = a >> 5, qi = a & 31, d = threadIdx.x;
     float M = -INFINITY;
-    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * kDf2Kv + kvh) * 32 + qi) * 130]);
+    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * n_q_groups + qblk) * 32 + qi) * 130]);
     float L = 0.0f, o = 0.0f;
     for (int c = 0; c < kDf2MaxChunks; ++c) {
-        const float* p = part + (((size_t) c * kDf2Kv + kvh) * 32 + qi) * 130;
+        const float* p = part + (((size_t) c * n_q_groups + qblk) * 32 + qi) * 130;
         const float mc = p[0];
         const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
         L += p[1] * w;
         o = fmaf(p[2 + d], w, o);
     }
     const int row = qi >> 2, g = qi & 3;
-    // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
-    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd);
+    quant_block(L > 0.0f ? o / L : 0.0f, (qblk * 4 + g) * (HD / 32) + (d >> 5), row, n_q_heads * HD, xq, xd);
 }
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
@@ -1588,12 +1600,22 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
 }
 
 // ---- the selector's walk: one block of 256 threads
+// Coupled drafts (STRATA_SPEC_GUMBEL=1, a sampled request): the target's token at position s + i is argmax(log p + G), G a hash of (seed, position, token) (sampler.cu gumbel_exp),
+// so the walk picks argmax(beta log q + G) with the same G over the candidates top-p keeps.  beta > 1 trusts q less where the drafter, not the target, is unsure.
+struct Df2Couple { float beta, kappa, top_p, a[2], b[2]; };   // a, b: the reported confidence is sigmoid(a + b logit(p)), the first draft's and the later ones'
+__device__ __forceinline__ float df2_gumbel(uint64_t seed, uint64_t counter, uint32_t token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; z ^= z >> 31;
+    return (float) -log(-log(((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0)));
+}
 template <bool Q4>
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
-                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
+                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob, Df2Couple cp) {
     __shared__ float vp[256];
-    __shared__ float sc[kDf2TopK];
+    __shared__ float sc[kDf2TopK], sv[kDf2TopK];
+    const int32_t* const meta = anchor_tok - 16;   // the round's meta words: 17 the first draft's counter, 21-22 the request's seed, 23 coupled
+    const bool coupled = cp.beta > 0.0f && meta[23] != 0;
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     if (tid == 0) prev = *anchor_tok;
@@ -1622,6 +1644,18 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
             if (lane == 0) sc[j] = unary[i * kDf2TopK + j] + acc;
         }
         __syncthreads();
+        if (coupled) {
+            if (tid < kDf2TopK) {
+                float mx = sc[0], z = 0.0f, better = 0.0f;
+                for (int j = 1; j < kDf2TopK; ++j) mx = fmaxf(mx, sc[j]);
+                for (int j = 0; j < kDf2TopK; ++j) { const float e = __expf(sc[j] - mx); z += e; if (sc[j] > sc[tid] || (sc[j] == sc[tid] && j < tid)) better += e; }
+                const uint64_t seed = (uint64_t) (uint32_t) meta[21] | (uint64_t) (uint32_t) meta[22] << 32;
+                sv[tid] = better < cp.top_p * z ? cp.beta * (sc[tid] - mx - logf(z)) + df2_gumbel(seed, (uint64_t) (uint32_t) meta[17] + (uint64_t) i, (uint32_t) tok[i * kDf2TopK + tid]) : -1e30f;
+            }
+            __syncthreads();
+            if (tid < kDf2TopK) sc[tid] = cp.kappa * sv[tid];
+            __syncthreads();
+        }
         if (tid == 0) {
             int bj = 0;
             float bv = sc[0];
@@ -1630,7 +1664,8 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
             float z = 0.0f;
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
             out_tok[i] = tok[i * kDf2TopK + bj];
-            out_prob[i] = 1.0f / z;
+            const int c1 = i > 0;
+            out_prob[i] = cp.b[c1] == 1.0f && cp.a[c1] == 0.0f ? 1.0f / z : 1.0f / (1.0f + __expf(cp.b[c1] * logf(fmaxf(z - 1.0f, 5e-4f)) - cp.a[c1]));
             prev = out_tok[i];
         }
         __syncthreads();
@@ -1694,9 +1729,11 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch) {
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+                   int n_q_heads, int n_kv_heads) {
+    const int n_q_groups = n_q_heads >> 2;
 #if defined(__HIP_PLATFORM_AMD__)
-    if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
+    if (g_attn_variant == 0 && n_q_heads == 32 && n_kv_heads == 8 && df2_attn_wmma_enabled()) {
         attn_part_wmma_gfx11_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch);
         check("attn_part_wmma_gfx11");
     } else
@@ -1711,16 +1748,16 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         }
         return major >= 8;
     }();
-    if (tc_ok) {
+    if (tc_ok && n_q_heads == 32 && n_kv_heads == 8) {
         attn_part_tc_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
         check("attn_part_tc");
     } else
 #endif
     {
-        attn_part_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
+        attn_part_kernel<<<dim3(n_q_groups, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant | (df2_causal(n_q_heads, n_kv_heads) ? 4 : 0), tag, epoch, n_q_heads, n_kv_heads);
         check("attn_part");
     }
-    attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
+    attn_merge_kernel<<<n_q_groups * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, n_q_heads);
     check("attn_merge");
 }
 
@@ -1741,6 +1778,37 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
                  int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
     kv_ring_kernel<<<dim3(rows, heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
     check("kv_ring");
+}
+
+namespace {
+// STRATA_DF2_AHEAD (see df2_wait_meta in the header)
+__global__ void wait_meta_kernel(const volatile int32_t* bell, volatile int32_t* ack, int32_t* __restrict__ dst, const volatile int32_t* src, int n, int n_slot,
+                                 unsigned long long timeout_ns) {
+    __shared__ int go_s;
+    if (threadIdx.x == 0) {
+        int go = 1;
+#if defined(__HIPCC__)
+        const unsigned long long t0 = wall_clock64() * 10ull;
+        unsigned iter = 0;
+        while (*bell == 0) {
+            strata_spin_pause();
+            if ((++iter & 63u) == 0u && wall_clock64() * 10ull - t0 > timeout_ns) { go = *bell != 0 ? 1 : 0; break; }
+        }
+#else
+        while (*bell == 0) strata_spin_pause();
+#endif
+        __threadfence_system();
+        go_s = go;
+    }
+    __syncthreads();
+    const int go = go_s;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = (i == n_slot && go == 0) ? -1 : src[i];
+    if (threadIdx.x == 0) { *ack = go != 0 ? 1 : 2; __threadfence_system(); }
+}
+}  // namespace
+void df2_wait_meta(const int32_t* bell, int32_t* ack, int32_t* dst, const int32_t* src, int n, int n_slot, unsigned timeout_ms, void* stream) {
+    wait_meta_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(bell, ack, dst, src, n, n_slot, (unsigned long long) timeout_ms * 1000000ull);
+    check("wait_meta");
 }
 
 void df2_rope_inv(float theta, double* inv, void* stream) {
@@ -1854,6 +1922,21 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             check("gemm8_tc");
         }
         return;
+    }
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+    if (mats[0].q4 && g_gemm_variant == 0 && rdna_side_on_bit(16)) {   // STRATA_SIDE & 16 (gfx103x): one lane a 32-weight block, activations in registers
+        static const int rf = [] { const char* e = std::getenv("STRATA_DF2_SIDE_R"); return e ? std::atoi(e) : 0; }();   // 8, 16, 32 rows a wave (0: by size)
+        static bool said = false;
+        dfs::Segs ss;
+        ss.n = n;
+        for (int i = 0; i < n; ++i)
+            ss.s[i] = dfs::Seg{reinterpret_cast<const uint8_t*>(segs.s[i].q), reinterpret_cast<const uint16_t*>(segs.s[i].d), segs.s[i].y, segs.s[i].n_out, segs.s[i].row0};
+        if (dfs::launch_gemm4(ss, xqp, xd, n_in, ncols, rows, st, rf)) {
+            if (!said) { said = true; std::fprintf(stderr, "strata dflash2: the sideways Q4_0 GEMM (STRATA_SIDE & 16)\n"); }
+            check("gemm4_side");
+            return;
+        }
     }
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
@@ -1986,8 +2069,11 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
-    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
-    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    static const Df2Couple cp = [] { auto f = [](const char* n, float d) { const char* e = std::getenv(n); return e && e[0] ? (float) std::atof(e) : d; }; const char* g = std::getenv("STRATA_SPEC_GUMBEL");
+        return Df2Couple{g && g[0] == '1' ? f("STRATA_DF2_COUPLE_BETA", 1.6f) : 0.0f, f("STRATA_DF2_COUPLE_KAPPA", 1.0f), f("STRATA_DF2_COUPLE_TOP_P", 0.95f),
+                         {f("STRATA_DF2_CAL_A0", 0.0f), f("STRATA_DF2_CAL_A1", 0.0f)}, {f("STRATA_DF2_CAL_B0", 1.0f), f("STRATA_DF2_CAL_B1", 1.0f)}}; }();
+    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, cp);
+    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, cp);
     check("select");
 }
 

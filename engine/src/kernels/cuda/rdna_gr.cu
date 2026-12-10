@@ -16,9 +16,13 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#include "rdna_side_hc.cuh"
+#endif
 
 namespace strata::kernels {
 
+bool rdna_side_on_bit(int bit);
 bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                         unsigned long long* sb = nullptr, int si = 0);
@@ -593,7 +597,13 @@ bool rdna_gr_enabled() {
 }
 
 // Once per card, from the verifier's init (fused_gr_check), outside any stream capture: the fused read's grid barrier word.
+hc_side::Workspace g_side_ws[64];
 void rdna_gr_init() {
+    int sd = 0;
+    if (rdna_side_on_bit(12) && cudaGetDevice(&sd) == cudaSuccess && sd >= 0 && sd < 64 && g_side_ws[sd].bar == nullptr) {   // STRATA_SIDE & 4, & 8
+        if (g_side_ws[sd].alloc() != hipSuccess) g_side_ws[sd].bar = nullptr;
+        else std::fprintf(stderr, "strata hc: GPU %d: the sideways int8 read (STRATA_SIDE)\n", sd);
+    }
     if (!gr_fused_requested()) return;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] != nullptr) return;
@@ -622,6 +632,11 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
         m.bar = g_gr_bar[dev];
     }
     cudaStream_t st = (cudaStream_t) stream;
+    if (n_tok <= 8 && dev >= 0 && dev < 64 && g_side_ws[dev].bar != nullptr && a[0].s_down != nullptr && a[0].s_up != nullptr) {
+        if (sb) { gpu_stamp(sb, si, st); gpu_stamp(sb, si + 1, st); }
+        hc_side::launch_from_rdna_gr(a, n_tok, g_side_ws[dev], stream, rdna_side_on_bit(8));
+        return;
+    }
     switch (n_tok) {
         case 1: launch_gr<1>(m, st, sb, si, dev); break;
         case 2: launch_gr<2>(m, st, sb, si, dev); break;
