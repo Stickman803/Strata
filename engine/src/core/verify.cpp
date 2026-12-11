@@ -1309,6 +1309,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         tap_slot_.assign((size_t) g.n_layers, -1);
         for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
+        if (std::getenv("STRATA_DIAG_TAP_ALL") != nullptr && g_diag_tapall == nullptr && g.n_layers <= 40 &&   // DIAG: allocated here, never inside a capture
+            cudaMalloc((void**) &g_diag_tapall, (size_t) T * 40 * N * 4) != cudaSuccess) { (void) cudaGetLastError(); g_diag_tapall = nullptr; }
         const size_t nt = tap_layers_.size();
         if (nt == 0 && tap_path == nullptr) {
             // a stage that holds none of the tapped layers: nothing to keep, nothing captured
@@ -2376,6 +2378,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 lpa.tap = tap_dev_ + (size_t) tap_slot_[(size_t) l] * N; lpa.tap_stride = (int) ((int64_t) tap_layers_.size() * N);
             }
 #endif
+            // DIAG (gibberish 2026-12-10): STRATA_DIAG_TAP_ALL=1: every other layer's block input too, into g_diag_tapall [max_t][40][N]
+            if (lpa.tap == nullptr && std::getenv("STRATA_DIAG_TAP_ALL") != nullptr && g.n_layers <= 40) {
+                if (g_diag_tapall != nullptr) { lpa.tap = g_diag_tapall + (size_t) l * N; lpa.tap_stride = (int) (40 * N); }
+            }
             if (!is_qsa_layer(g, l)) {
                 const WeightRef *p1 = need(v, "attn_qkv.weight", err), *p2 = need(v, "attn_gate.weight", err), *p3 = need(v, "ssm_out.weight", err);
                 if (!p1 || !p2 || !p3) return false;
@@ -4708,7 +4714,7 @@ bool Verifier::capture_commit(std::string& err) {
     try {
         strata::kernels::gstamp(10, cs_);
         ss.flush_gdn_deferred(cs_);
-        if (m_spin_ != nullptr) strata::kernels::behind_take(commit_, m_commit_, (int) (2 + MT), (int32_t*) m_spin_ + 1, cs_);
+        if (m_spin_ != nullptr) strata::kernels::behind_take(commit_, m_commit_, (int) (2 + MT), (int32_t*) m_spin_ + 1, cs_, [] { const char* e = std::getenv("STRATA_TAKE_CONSUME"); return !e || e[0] != '0'; }());
         else copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
@@ -4963,6 +4969,7 @@ void Verifier::zero_words() {
 // Right after a window's commit is settled and the drafter's round runs, arm() launches the next window - one graph for every width - on the other
 // of two queues (Windows takes ~110 us between two submissions of one queue, none across two), with the round and the commit that follow it, and
 // the helper card's program.  Its first kernel (any_wait) streams weights until run() has staged the tokens and gives the width.  drop_behind calls it off.
+float* g_diag_tapall = nullptr;   // DIAG: STRATA_DIAG_TAP_ALL
 bool Verifier::any_on() { static const bool on = env_on("STRATA_ANY"); return on; }
 
 cudaError_t Verifier::commit_launch(cudaStream_t s) { ++commits_; return cudaGraphLaunch(commit_exec_, s); }
@@ -5040,6 +5047,7 @@ void Verifier::arm() {
 // the tokens are staged: the waiting window may start
 bool Verifier::any_start(int T) {
     for (const Clock::time_point tk = Clock::now(); ((volatile int32_t*) h_spin_)[1] == -1 && ms_since(tk) < 500.0;) {}   // the commit before it has read its block
+    if (((volatile int32_t*) h_spin_)[1] == -1) { static int64_t n = 0; if (++n <= 5 || n % 100 == 0) std::fprintf(stderr, "strata verify: the commit before a waiting window had not read its block after 500 ms (%lld so far)\n", (long long) n); }
     h_commit_[0] = 0;   // a commit nobody staged keeps nothing
     ((volatile int32_t*) h_spin_)[1] = -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -5526,6 +5534,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // the commit queued behind the last window has read its block (it ran right after that round)
             if (commit_riding_)
                 for (const Clock::time_point tk = Clock::now(); ((volatile int32_t*) h_spin_)[1] == -1 && ms_since(tk) < 500.0;) {}
+            if (commit_riding_ && ((volatile int32_t*) h_spin_)[1] == -1) { static int64_t n = 0; if (++n <= 5 || n % 100 == 0) std::fprintf(stderr, "strata verify: the commit behind the last window had not read its block after 500 ms (%lld so far)\n", (long long) n); }
             behind_waits_ = behind_((void*) cs_);
             if (behind_waits_) {
                 keep_staged_ = -1;

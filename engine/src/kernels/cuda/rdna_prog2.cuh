@@ -839,9 +839,9 @@ LP_FN int rec(LP_SIG) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) { const H2 h = __builtin_bit_cast(H2, w[i]); s[8 * k + 2 * i] = (float) h.x; s[8 * k + 2 * i + 1] = (float) h.y; } }
 #pragma unroll
-        for (int i = 0; i < LN / 2; ++i) pd[i] = ld<float>(lg, lo + (half + 2 * i) * 1024 + 512 + col * 4);
+        for (int i = 0; i < LN / 2; ++i) pd[i] = (int) half + 2 * i < P ? ld<float>(lg, lo + (half + 2 * i) * 1024 + 512 + col * 4) : 0.f;   // only the kept tokens' slots: a slot past P holds whatever an older window left there (a NaN there times its weight 0 is NaN: gibberish 2026-12-10)
 #pragma unroll
-        for (int i = 0; i < LN / 8; ++i) pk[i] = ld<float4>(lg, lo + (wave + 8 * i) * 1024 + lane * 16);
+        for (int i = 0; i < LN / 8; ++i) pk[i] = (int) wave + 8 * i < P ? ld<float4>(lg, lo + (wave + 8 * i) * 1024 + lane * 16) : make_float4(0.f, 0.f, 0.f, 0.f);
         cv = ld<float>(lc, (head * LC + lane) * 4); if (P > 0) c0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, cv), P - 1)); }
     LP_GATE
     // a token's LDS: q, k, v, z (128 each), both halves' sums for the delta and for the output (4 x 128), 8 + 8 wave sums, 4 norm sums, the log gate, beta; then W[slot][2 T]

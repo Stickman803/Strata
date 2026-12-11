@@ -103,6 +103,9 @@ public:
     bool has_pending() const { return !pending_.empty(); }
 
     int64_t resident() const { return resident_; }
+    /// STRATA_CACHE_AUDIT (diagnostic): reads every slot the peer's table names back and compares it with the expert's
+    /// bytes in the source; returns how many differ (the first few are described in `first`), `checked` the count read.
+    int64_t audit(int64_t& checked, std::string& first, int64_t from = 0, int64_t count = -1);
     /// the last launch writes its rows into the host rows itself (the caller must not touch them)
     bool launched_direct() const { return launched_direct_; }
     /// whether a launch given host rows writes them itself (STRATA_PEER_DIRECT, default on): then the caller need not

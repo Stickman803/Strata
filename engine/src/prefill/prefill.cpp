@@ -5622,6 +5622,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     give_back(consumed);
                     break;
                 }
+                // DIAG (gibberish 2026-12-11): STRATA_DIAG_PF_NAN: the residual entering each layer of a short batched read (T <= 256):
+                // non-finite values, the rows that hold them, and the largest finite |x| (an overflow grows before it turns NaN)
+                if (static const bool pf_nan = std::getenv("STRATA_DIAG_PF_NAN") != nullptr; pf_nan && T <= 256) {
+                    cudaStreamSynchronize(m.cs);
+                    std::vector<float> h((size_t) T * D);
+                    cudaMemcpy(h.data(), m.R, h.size() * 4, cudaMemcpyDeviceToHost);
+                    int64_t c = 0, rows = 0, first = -1; double mx = 0; int64_t mrow = -1;
+                    std::string rs;
+                    for (int64_t t = 0; t < T; ++t) {
+                        int64_t rc = 0; double rm = 0;
+                        for (int64_t d = 0; d < D; ++d) { const float v = h[(size_t) (t * D + d)]; if (!std::isfinite(v)) ++rc; else rm = std::max(rm, (double) std::fabs(v)); }
+                        if (rc) { ++rows; if (first < 0) first = t; if (rs.size() < 120) rs += " " + std::to_string(t); }
+                        c += rc; if (rm > mx) { mx = rm; mrow = t; }
+                    }
+                    std::fprintf(stderr, "strata diag pf: p0 %lld T %lld layer %lld %s in: non-finite %lld in %lld rows (first %lld:%s), max |x| %.4g at row %lld\n",
+                                 (long long) p0, (long long) T, (long long) l, half == 0 ? "attn" : "ffn", (long long) c, (long long) rows, (long long) first, rs.c_str(), mx, (long long) mrow);
+                }
                 // ---- the hyper-connection read of this half
                 const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
                 const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
@@ -7273,6 +7290,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 else
                                     i8_l = strata::kernels::native_expert_i8_prompt(i8_L, i8_rows / i8_groups);
                             }
+                            // The peer's experts (gibberish 2026-12-11): the expert split above gave the peer its rows because peer_layer_i8_ok said this
+                            // layer runs on the int8 kernels, judged without the size floor.  On a short chunk (a small picture's 32-token read) the
+                            // average group falls under the floor (256 entries), so the floor turned the int8 route off here while the peer still
+                            // held rows that no other route computes: the combine read rows of Dm nobody wrote (1e37, inf), layer 6 or 10 went NaN
+                            // and the reply was garbage.  The floor is a speed rule, not a limit of the kernel: with peer rows and no MMQ it gives way.
+                            static const bool peer_floor_fix = [] { const char* e = std::getenv("STRATA_PEER_I8_FLOOR_FIX"); return e == nullptr || e[0] != '0'; }();
+                            if (peer_floor_fix && !i8_l && !i8_few && i8_same && !order_peer.empty() && !use_mmq)
+                                i8_l = strata::kernels::native_expert_i8_prompt(i8_L, strata::kernels::kI8MinGroupEntries);
                             if (i8_count_on() && i8_groups > 0) {
                                 I8Count& c = i8_count();
                                 c.min_avg = std::min<int64_t>(c.min_avg, i8_rows / i8_groups);
@@ -7484,6 +7509,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
                         const bool peer_i8 = i8_l && !wmma_l && m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr;
                         peer_now = (use_mmq || peer_i8) && !order_peer.empty();
+                        if (!peer_now && !order_peer.empty()) {   // nothing would compute the peer's rows: refuse rather than combine unwritten rows
+                            err = "prefill: layer " + std::to_string((long long) l) + ": the peer holds " + std::to_string((long long) rows_peer) +
+                                  " rows of " + std::to_string((long long) order_peer.size()) + " experts but neither MMQ nor the int8 kernels take this layer (T " +
+                                  std::to_string((long long) T) + ")";
+                            std::fprintf(stderr, "strata prefill: BUG %s\n", err.c_str());
+                            return false;
+                        }
                         if (peer_now) {
                             PeerPrefill& P = *m.pp;
                             // the host route's copies beside the compute stream: the primary's own experts start at once
@@ -10490,6 +10522,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 bool normed = false;
                 for (int half = 0; half < 2; ++half) {
+                    // DIAG (gibberish 2026-12-11): STRATA_DIAG_PF_NAN: the residual entering each layer of a short batched read (T <= 256):
+                    // non-finite values, the rows that hold them, and the largest finite |x| (an overflow grows before it turns NaN)
+                    if (static const bool pf_nan = std::getenv("STRATA_DIAG_PF_NAN") != nullptr; pf_nan && T <= 256) {
+                        cudaStreamSynchronize(m.cs);
+                        std::vector<float> h((size_t) T * D);
+                        cudaMemcpy(h.data(), m.R, h.size() * 4, cudaMemcpyDeviceToHost);
+                        int64_t c = 0, rows = 0, first = -1; double mx = 0; int64_t mrow = -1;
+                        std::string rs;
+                        for (int64_t t = 0; t < T; ++t) {
+                            int64_t rc = 0; double rm = 0;
+                            for (int64_t d = 0; d < D; ++d) { const float v = h[(size_t) (t * D + d)]; if (!std::isfinite(v)) ++rc; else rm = std::max(rm, (double) std::fabs(v)); }
+                            if (rc) { ++rows; if (first < 0) first = t; if (rs.size() < 120) rs += " " + std::to_string(t); }
+                            c += rc; if (rm > mx) { mx = rm; mrow = t; }
+                        }
+                        std::fprintf(stderr, "strata diag pf2: p0 %lld T %lld layer %lld %s in: non-finite %lld in %lld rows (first %lld:%s), max |x| %.4g at row %lld\n",
+                                     (long long) p0, (long long) T, (long long) l, half == 0 ? "attn" : "ffn", (long long) c, (long long) rows, (long long) first, rs.c_str(), mx, (long long) mrow);
+                    }
                     // ---- the hyper-connection read of this half (run_impl's)
                     const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
                     const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",

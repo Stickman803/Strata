@@ -34,6 +34,6 @@ void h2_run(H2Head* h, const float* mixed, const void* xq, int T, H2Shared* m, i
 void h2_top16(H2Head* h, const float* x, const void* xq, int rows, const int32_t* ids, float* val, int32_t* tok, void* stream);
 /// The queue behind a window (STRATA_DF2_AHEAD=2).  behind_take: n words from mapped memory, the first one echoed into *ack; behind_spin keeps the
 /// card's queue awake until *go reaches the ticket (3 ms at most), so that what is launched meanwhile starts at once.
-void behind_take(int32_t* dst, const int32_t* src, int n, int32_t* ack, void* stream);
+void behind_take(int32_t* dst, const int32_t* src, int n, int32_t* ack, void* stream, bool consume = false);
 void behind_spin(const uint32_t* go, uint32_t ticket, void* stream);
 }  // namespace strata::kernels

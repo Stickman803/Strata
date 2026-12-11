@@ -16659,6 +16659,46 @@ int main(int argc, char** argv) {
                 --n;
             }
         };
+        // STRATA_RT_CHECK (on by default; 0 turns it off, ~20 us a window): after every window, the read-through bookkeeping must agree with itself -
+        // every expert the table puts in a slot is the one that slot says it holds, no slot is held twice, the free
+        // list holds only empty slots, and no claim of the window is left in the log the host did not take.
+        int64_t rt_audits = 0, rt_bad_audits = 0;
+        auto rt_audit = [&]() {
+            static const bool on = [] { const char* e = std::getenv("STRATA_RT_CHECK"); return e == nullptr || std::atoi(e) != 0; }();
+            if (!on || !rt.on) return;
+            ++rt_audits;
+            const uint32_t *f = ver.rt_free(), *in = ver.rt_log();
+            int64_t bad_map = 0, dup = 0, free_held = 0, free_dup = 0, stale_log = 0, who_wrong = 0;
+            std::vector<int32_t> holder(rt.who.size(), -1);
+            for (size_t i = 0; i < host_res.size(); ++i) {
+                const int32_t s = host_res[i];
+                if (s < 0) continue;
+                if ((size_t) s >= holder.size()) { ++bad_map; continue; }
+                if (holder[(size_t) s] >= 0) ++dup; else holder[(size_t) s] = (int32_t) i;
+                if (rt.who[(size_t) s] != (int32_t) i) ++who_wrong;
+            }
+            std::vector<uint8_t> in_free(rt.who.size(), 0);
+            for (uint32_t k = 0; k < f[0] && k < 127; ++k) {
+                const uint32_t s = f[1 + k];
+                if (s >= in_free.size()) { ++bad_map; continue; }
+                if (in_free[s]++) ++free_dup;
+                if (holder[s] >= 0 || rt.who[s] >= 0) ++free_held;
+            }
+            for (int k = 0; k < 64; ++k) stale_log += (in[k] >> 31) != 0;
+            int64_t who_stale = 0;
+            for (size_t s = 0; s < rt.who.size(); ++s)
+                if (rt.who[s] >= 0 && host_res[(size_t) rt.who[s]] != (int32_t) s) ++who_stale;
+            if (who_stale && rt_bad_audits < 20) std::fprintf(stderr, "strata rt check: window %lld: %lld slots name an expert the table puts elsewhere\n", (long long) rt_audits + 0, (long long) who_stale);
+            const bool bad = bad_map || dup || free_held || free_dup || stale_log || who_wrong || who_stale || f[0] > 64;
+            rt_bad_audits += bad;
+            if (bad && rt_bad_audits <= 20)
+                std::fprintf(stderr, "strata rt check: window %lld: BAD - %lld slots held twice, %lld table entries the slot does not name, "
+                                     "%lld free slots still held, %lld free slots listed twice, %lld claims left in the log, %lld out of range, %u free\n",
+                             (long long) rt_audits, (long long) dup, (long long) who_wrong, (long long) free_held, (long long) free_dup,
+                             (long long) stale_log, (long long) bad_map, f[0]);
+            if ((rt_audits & 4095) == 0)
+                std::fprintf(stderr, "strata rt check: %lld windows checked, %lld bad\n", (long long) rt_audits, (long long) rt_bad_audits);
+        };
         auto rt_note = [&](const int32_t* log, int T) {   // right after a window: a prompt that borrows slots must find them in the table
             ++rt.clock;
             for (int64_t l = 0; l < g.n_layers; ++l)
@@ -16672,12 +16712,14 @@ int main(int argc, char** argv) {
                 rt.who[s] = (int32_t) i;
                 rt.used[s] = rt.clock;
             }
-            if (k == 0) return;
-            rt.in += k;
-            rt.full += k == f[0];
-            f[0] -= k;
-            std::memmove(f + 1, f + 1 + k, f[0] * 4);
-            rt_empty((int) k);
+            if (k != 0) {
+                rt.in += k;
+                rt.full += k == f[0];
+                f[0] -= k;
+                std::memmove(f + 1, f + 1 + k, f[0] * 4);
+                rt_empty((int) k);
+            }
+            rt_audit();
         };
         if (strata::core::Verifier::read_through() && ver.rt_free() != nullptr) {
             if (!drive.d.usage.empty() || !stages.empty() || !peer.valid() || host_res.empty()) std::fprintf(stderr, "strata rt: STRATA_RT needs --adapt-swaps 0, one main card and a peer\n");
@@ -22643,6 +22685,19 @@ int main(int argc, char** argv) {
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
+                    if (static const bool ln = std::getenv("STRATA_DIAG_LOGNAN") != nullptr; ln) {   // DIAG (gibberish 2026-12-10)
+                        static long long was = 0; const long long n = strata::kernels::rdna_prog2_lognan();
+                        if (n != was) { std::fprintf(stderr, "strata diag: the GDN logs hold %lld non-finite values (were %lld) after a prompt window at %lld, T %d (read %lld..%lld)\n", n, was, (long long) q, (int) T, (long long) a, (long long) b); was = n;
+                            std::string rep = strata::kernels::rdna_prog2_nanreport(), taps;
+                            if (strata::core::g_diag_tapall != nullptr) {
+                                std::vector<float> ta((size_t) T * 40 * g.n_embd);
+                                if (cudaMemcpy(ta.data(), strata::core::g_diag_tapall, ta.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess)
+                                    for (int l = 0; l < 40; ++l) { long long c = 0, z = 0; for (int t = 0; t < T; ++t) for (int64_t j = 0; j < g.n_embd; ++j) { const float v = ta[((size_t) t * 40 + l) * g.n_embd + j]; c += !std::isfinite(v); z += v == 0.f; } taps += " " + std::to_string(l) + ":" + std::to_string(c) + (z == (long long) T * g.n_embd ? "z" : ""); }
+                                else (void) cudaGetLastError();
+                            }
+                            std::fprintf(stderr, "strata diag: non-finite by GDN layer (state/halfs/log):%s\nstrata diag: non-finite block inputs by layer (z: never written):%s\n", rep.c_str(), taps.c_str());
+                        }
+                    }
 #if defined(STRATA_HAVE_DFLASH2)
                     if (use_df2) {
                         const float* tp = df2_win_taps((int) T, e);
@@ -23878,10 +23933,19 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+            // DIAG (gibberish 2026-12-11): STRATA_DIAG_LOGNAN: where the GDN state of layers 16+ turns non-finite between two parts of a prompt
+            auto diag_sn = [&](const char* where, int64_t x0, int64_t x1) {
+                static const bool on = std::getenv("STRATA_DIAG_LOGNAN") != nullptr; if (!on) return;
+                long long o[4]; strata::kernels::rdna_prog2_statenan(o); static long long was0 = 0, was1 = 0;
+                if (o[0] != was0 || o[1] != was1 || o[0] > 0 || o[1] > 0) std::fprintf(stderr, "strata diag: %s %lld..%lld: GDN state non-finite %lld, gate sums non-finite %lld, log count %lld next %lld\n", where, (long long) x0, (long long) x1, o[0], o[1], o[2], o[3]);
+                was0 = o[0]; was1 = o[1];
+            };
+            diag_sn("prompt parts begin", read_from, n);
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
+                diag_sn(win ? "before the refill of a windows part" : "before the loan of a batched part", at, to);
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
@@ -23898,8 +23962,10 @@ int main(int argc, char** argv) {
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
+                diag_sn(win ? "after the refill, before the windows" : "after the loan, before the batched read", at, read_to);
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
+                diag_sn(win ? "after the windows" : "after the batched read", at, read_to);
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
                     (win ? req_times.windows_ms : req_times.read_ms) += ms;
@@ -23946,6 +24012,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                          "above); the request goes on without it\n", (long long) to);
                 }
+                if (to == turn_at || to == root_at || to == message_at || to == pin_at) diag_sn("after the checkpoint", to, to);
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 if (trace && to == message_at)
@@ -25514,6 +25581,10 @@ int main(int argc, char** argv) {
                     finish = "nonfinite";
                     break;
                 }
+                if (static const bool ln = std::getenv("STRATA_DIAG_LOGNAN") != nullptr; ln) {   // DIAG (gibberish 2026-12-10): when the GDN logs first hold a NaN
+                    static long long was = 0; const long long n = strata::kernels::rdna_prog2_lognan();
+                    if (n != was) { std::fprintf(stderr, "strata diag: the GDN logs hold %lld non-finite values (were %lld) after a decode window at %lld, T %d, kept %d, first %d\n", n, was, (long long) p, (int) T, (int) (a + 1), (int) first_window); was = n; }
+                }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (df2_rung) { df2.resident(); ver.arm(); }   // STRATA_ANY: the next window goes onto the card while the drafter works
 #endif
@@ -25526,6 +25597,38 @@ int main(int argc, char** argv) {
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
+                // DIAG (2026-12-10 gibberish): STRATA_DIAG_DECODE_TAPS=<file>: while <file>.on exists, every decode window's committed rows of the
+                // drafter's taps (the block inputs of the tap layers, [rows][taps][n_embd] floats) are appended as int64 pos, int64 rows, floats -
+                // the hidden state at several depths, to find the first layer where a broken engine leaves a fresh one
+                if (static const char* dt = std::getenv("STRATA_DIAG_DECODE_TAPS"); dt != nullptr && use_df2 && ver.tap_dev() != nullptr) {
+                    static const std::string on_path = std::string(dt) + ".on";
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        std::string ls;
+                        for (const int t : df2.tap_layers()) ls += " " + std::to_string(t);
+                        std::fprintf(stderr, "strata diag: decode taps go to %s while %s exists; tap layers%s\n", dt, on_path.c_str(), ls.c_str());
+                    }
+                    if (std::FILE* tf = std::fopen(on_path.c_str(), "rb")) {
+                        std::fclose(tf);
+                        const int64_t fpr = (int64_t) df2.tap_layers().size() * g.n_embd, rows = a + 1, p0 = p;
+                        std::vector<float> th((size_t) (rows * fpr));
+                        if (cudaDeviceSynchronize() == cudaSuccess && cudaMemcpy(th.data(), ver.tap_dev(), th.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                            if (std::FILE* f = std::fopen(dt, "ab")) {
+                                std::fwrite(&p0, 8, 1, f); std::fwrite(&rows, 8, 1, f); std::fwrite(th.data(), 4, th.size(), f); std::fclose(f);
+                            }
+                        } else (void) cudaGetLastError();
+                        long long w6[6]; strata::kernels::rdna_prog2_words(w6);
+                        if (strata::core::g_diag_tapall != nullptr) {
+                            std::vector<float> ta((size_t) ((a + 1) * 40 * g.n_embd));
+                            if (cudaMemcpy(ta.data(), strata::core::g_diag_tapall, ta.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                                if (std::FILE* f = std::fopen((std::string(dt) + ".all").c_str(), "ab")) { const int64_t p0 = p, rows = a + 1; std::fwrite(&p0, 8, 1, f); std::fwrite(&rows, 8, 1, f); std::fwrite(ta.data(), 4, ta.size(), f); std::fclose(f); }
+                            } else (void) cudaGetLastError();
+                        }
+                        if (first_window) { static int nd = 0; strata::kernels::rdna_prog2_dump((std::string(dt) + ".s" + std::to_string(nd++)).c_str()); }
+                        if (std::FILE* f = std::fopen((std::string(dt) + ".w").c_str(), "ab")) { std::fprintf(f, "pos %lld T %d kept %lld lgp %lld %lld any %lld %lld %lld at %lld\n", (long long) p, (int) T, (long long) (a + 1), w6[0], w6[1], w6[2], w6[3], w6[4], w6[5]); std::fclose(f); }
+                    }
+                }
                 if (use_df2 && !df2_rung) df2.note_rows(window.data(), a + 1, p);
                 // --draft auto: the drafter this request does not use keeps up with the commit (its context / its K/V), so a later request can use it
                 if (use_df2 && o.draft_auto && !merged && !draft_keep_off) {
@@ -26383,6 +26486,199 @@ int main(int argc, char** argv) {
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
+            // The expert-cache audit (STRATA_CACHE_AUDIT): slots the table names are read back and compared with the experts'
+            // bytes in the arena - the only check that says the cache holds what it claims (a wrong expert gives plausible-
+            // looking nonsense, never an error).  Default (auto): a rotating sample of 96 slots of each card after every
+            // request, and every slot of both cards after a reply whose drafts all failed (the 2026-12-10 gibberish showed as
+            // 0 of 7766 accepted); 1: every slot after every request (~8 s); 0: off.
+            {
+                static const int audit_mode = [] { const char* e = std::getenv("STRATA_CACHE_AUDIT"); return e == nullptr || std::strcmp(e, "auto") == 0 ? 2 : std::atoi(e); }();
+                static int64_t audit_at = 0, peer_audit_at = 0;
+                const bool collapsed = draft_offered >= 100 && draft_accepted * 100 < draft_offered * 3;
+                const bool full = audit_mode == 1 || (audit_mode == 2 && collapsed);
+                if (audit_mode != 0 && srcp != nullptr) {
+                    const auto t_au = Clock::now();
+                    int64_t n_chk = 0, n_bad = 0, n_res = 0;
+                    const strata::core::OnDevice on_au(primary_device);
+                    cudaStream_t as = nullptr;   // non-blocking: the legacy stream would wait for a window armed ahead (STRATA_ANY)
+                    cudaStreamCreateWithFlags(&as, cudaStreamNonBlocking);
+                    std::vector<uint8_t> got;
+                    for (size_t i = 0; i < host_res.size(); ++i) if (host_res[i] >= 0) ++n_res;
+                    const int64_t want = full ? n_res : std::min<int64_t>(96, n_res), from = full || n_res == 0 ? 0 : audit_at % n_res;
+                    int64_t k = -1;
+                    for (size_t i = 0; i < host_res.size() && n_chk < want; ++i) {
+                        const int32_t s = host_res[i];
+                        if (s < 0 || ++k < from) continue;
+                        const int64_t l = (int64_t) i / g.n_expert, x = (int64_t) i % g.n_expert;
+                        const uint8_t* b = srcp->blob_stable(l, x);
+                        if (b == nullptr) continue;
+#if defined(STRATA_HAVE_Q4S)
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, x);
+#else
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+#endif
+                        ++n_chk;
+                        got.resize((size_t) nb);
+                        if (cudaMemcpyAsync(got.data(), xcache.device_slot(s), (size_t) nb, cudaMemcpyDeviceToHost, as) != cudaSuccess ||
+                            cudaStreamSynchronize(as) != cudaSuccess) { std::fprintf(stderr, "strata audit: read failed\n"); break; }
+                        if (std::memcmp(got.data(), b, (size_t) nb) != 0) {
+                            size_t at = 0;
+                            while (at < (size_t) nb && got[at] == b[at]) ++at;
+                            if (++n_bad <= 12)
+                                std::fprintf(stderr, "strata audit: layer %lld expert %lld in slot %d differs from byte %llu of %lld (the slot names %d; %s)\n",
+                                             (long long) l, (long long) x, (int) s, (unsigned long long) at, (long long) nb,
+                                             rt.on ? (int) rt.who[(size_t) s] : -2,
+                                             rt.on ? (rt.used[(size_t) s] > 10240 ? "read through or used since the start" : "from the profile") : "RT off");
+                        }
+                    }
+                    cudaStreamDestroy(as);
+                    audit_at = from + n_chk;
+                    if (full || n_bad > 0)
+                        std::fprintf(stderr, "strata audit: %lld of %lld cached experts differ from the arena%s (%.0f ms)\n", (long long) n_bad,
+                                     (long long) n_chk, collapsed ? " - after a reply whose drafts all failed" : "",
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t_au).count());
+                    if (peer.valid()) {
+                        const auto t_pa = Clock::now();
+                        int64_t p_chk = 0;
+                        std::string p_first;
+                        const int64_t p_bad = peer.audit(p_chk, p_first, full ? 0 : peer_audit_at, full ? -1 : 96);
+                        peer_audit_at += p_chk;
+                        if (full || p_bad > 0)
+                            std::fprintf(stderr, "strata audit: %lld of %lld peer experts differ from the arena (%.0f ms)\n%s", (long long) p_bad,
+                                         (long long) p_chk, std::chrono::duration<double, std::milli>(Clock::now() - t_pa).count(), p_first.c_str());
+                    }
+                    // The weight audit (2026-12-10 gibberish): the dense weights on the card and the experts' bytes in RAM, hashed
+                    // after the first request and again after a collapse (or every request with STRATA_WEIGHT_AUDIT=1). The expert
+                    // audit above compares a slot with the RAM copy, so a write into the RAM copy itself, or into a dense tensor,
+                    // is invisible to it; this names what changed.
+                    {
+                        static const bool every = [] { const char* e = std::getenv("STRATA_WEIGHT_AUDIT"); return e != nullptr && e[0] == '1'; }();
+                        static std::vector<uint64_t> base_h;
+                        static std::vector<std::string> base_n;
+                        const bool first = base_h.empty();
+                        if (first || full || every) {
+                            const auto t_w = Clock::now();
+                            auto mix = [](const uint8_t* p, size_t n) {
+                                uint64_t h = 1469598103934665603ull ^ n;
+                                size_t i = 0;
+                                for (; i + 8 <= n; i += 8) { uint64_t v; std::memcpy(&v, p + i, 8); h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
+                                for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+                                return h;
+                            };
+                            std::vector<uint64_t> hs;
+                            std::vector<std::string> ns;
+                            std::vector<uint8_t> buf;
+                            cudaStream_t ws = nullptr;
+                            cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking);
+                            auto dev_hash = [&](const void* d, uint64_t n) -> uint64_t {
+                                uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
+                                const uint64_t step = 64ull << 20;
+                                for (uint64_t o = 0; o < n; o += step) {
+                                    const uint64_t m = std::min(step, n - o);
+                                    buf.resize((size_t) m);
+                                    if (cudaMemcpyAsync(buf.data(), (const uint8_t*) d + o, (size_t) m, cudaMemcpyDeviceToHost, ws) != cudaSuccess ||
+                                        cudaStreamSynchronize(ws) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+                                    h = (h * 31) ^ mix(buf.data(), (size_t) m);
+                                }
+                                return h;
+                            };
+                            for (const auto& [name, w] : wt.all()) {
+                                if (w.data != nullptr && w.bytes > 0) { hs.push_back(dev_hash(w.data, w.bytes)); ns.push_back(name); }
+                                if (w.native_data != nullptr && w.native_bytes > 0) { hs.push_back(dev_hash(w.native_data, w.native_bytes)); ns.push_back(name + " (native)"); }
+                            }
+                            {   // the RoPE tables are built once at load and read by every window: constant like the weights
+                                const strata::kernels::QsaShapes qr = strata::core::qsa_shapes(g);
+                                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                                    const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
+                                    const uint64_t rb = (uint64_t) st.max_cells * (uint64_t) (qr.n_rot / 2) * 4;
+                                    if (st.cos_tab != nullptr) { hs.push_back(dev_hash(st.cos_tab, rb)); ns.push_back("rope cos table, QSA " + std::to_string(j)); }
+                                    if (st.sin_tab != nullptr) { hs.push_back(dev_hash(st.sin_tab, rb)); ns.push_back("rope sin table, QSA " + std::to_string(j)); }
+                                }
+                            }
+                            cudaStreamDestroy(ws);
+                            const int64_t n_dense = (int64_t) hs.size();
+                            for (size_t i = 0; i < host_res.size(); ++i) {
+                                const int64_t l = (int64_t) i / g.n_expert, x = (int64_t) i % g.n_expert;
+                                const uint8_t* b = srcp->blob_stable(l, x);
+                                if (b == nullptr) continue;
+#if defined(STRATA_HAVE_Q4S)
+                                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, x);
+#else
+                                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+#endif
+                                hs.push_back(mix(b, (size_t) nb));
+                                ns.push_back("expert " + std::to_string(l) + "." + std::to_string(x) + " in RAM");
+                            }
+                            const double w_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_w).count();
+                            if (first) {
+                                base_h = hs; base_n = ns;
+                                std::fprintf(stderr, "strata audit: weights hashed: %lld dense tensors on the card, %lld experts in RAM (%.0f ms)\n",
+                                             (long long) n_dense, (long long) (hs.size() - (size_t) n_dense), w_ms);
+                            } else {
+                                int64_t changed = 0;
+                                for (size_t i = 0; i < hs.size() && i < base_h.size(); ++i)
+                                    if (hs[i] != base_h[i] && ++changed <= 20)
+                                        std::fprintf(stderr, "strata audit: CHANGED since the first request: %s\n", ns[i].c_str());
+                                std::fprintf(stderr, "strata audit: %lld of %zu weights changed since the first request (%.0f ms)%s\n", (long long) changed,
+                                             hs.size(), w_ms, hs.size() != base_h.size() ? " - the count differs" : "");
+                            }
+                        }
+                    }
+                    // The KV audit (2026-12-10 gibberish): with KV streaming the K/V's authoritative copy is in pinned RAM and VRAM holds
+                    // pages of it in slots; every resident page must equal its host copy over the live cells, and the map must agree with
+                    // itself. After a collapse, or every request with STRATA_KV_AUDIT=1.
+                    {
+                        static const bool kv_every = [] { const char* e = std::getenv("STRATA_KV_AUDIT"); return e != nullptr && e[0] == '1'; }();
+                        if (full || kv_every) {
+                            const auto t_k = Clock::now();
+                            (void) cudaDeviceSynchronize();
+                            const strata::kernels::QsaShapes qk = strata::core::qsa_shapes(g);
+                            const int64_t L = (int64_t) live.size(), ps = qk.page_size, nkv = qk.n_head_kv, hdim = qk.head_dim, scb = (hdim / 64) * 2;
+                            int64_t pages = 0, bad_pages = 0, bad_map = 0, states = 0;
+                            std::string first_bad;
+                            std::vector<int32_t> sb, pt;
+                            std::vector<uint8_t> da, ha;
+                            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                                const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
+                                if (st.kv_mode != 1 || !st.kv_int8 || st.kv_hybrid || st.kv_q4 || st.map.slot_block == nullptr || st.map.page_table == nullptr) continue;
+                                ++states;
+                                sb.resize((size_t) st.map.n_slots);
+                                pt.resize((size_t) st.map.n_blocks);
+                                if (cudaMemcpy(sb.data(), st.map.slot_block, sb.size() * 4, cudaMemcpyDefault) != cudaSuccess ||
+                                    cudaMemcpy(pt.data(), st.map.page_table, pt.size() * 4, cudaMemcpyDefault) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                                struct Arr { const uint8_t* dev; const uint8_t* host; int64_t w; const char* name; };
+                                const Arr arrs[4] = {{(const uint8_t*) st.k_q, (const uint8_t*) st.host.k_q, hdim, "K"}, {(const uint8_t*) st.v_q, (const uint8_t*) st.host.v_q, hdim, "V"},
+                                                     {(const uint8_t*) st.k_scale, (const uint8_t*) st.host.k_scale, scb, "K scales"}, {(const uint8_t*) st.v_scale, (const uint8_t*) st.host.v_scale, scb, "V scales"}};
+                                for (int64_t s = 0; s < st.map.n_slots; ++s) {
+                                    const int32_t blk = sb[(size_t) s];
+                                    if (blk < 0) continue;
+                                    if (blk >= st.map.n_blocks || pt[(size_t) blk] != (int32_t) s) { ++bad_map; continue; }
+                                    const int64_t valid = std::min<int64_t>(ps, L - (int64_t) blk * ps);
+                                    if (valid <= 0) continue;
+                                    ++pages;
+                                    const char* what = nullptr;
+                                    for (const Arr& a : arrs) {
+                                        if (a.dev == nullptr || a.host == nullptr) continue;
+                                        for (int64_t h = 0; h < nkv && what == nullptr; ++h) {
+                                            const size_t n = (size_t) (valid * a.w);
+                                            da.resize(n); ha.resize(n);
+                                            if (cudaMemcpy(da.data(), a.dev + (size_t) (((s * nkv + h) * ps) * a.w), n, cudaMemcpyDefault) != cudaSuccess ||
+                                                cudaMemcpy(ha.data(), a.host + (size_t) ((((int64_t) blk * nkv + h) * ps) * a.w), n, cudaMemcpyDefault) != cudaSuccess) { (void) cudaGetLastError(); break; }
+                                            if (std::memcmp(da.data(), ha.data(), n) != 0) what = a.name;
+                                        }
+                                        if (what != nullptr) break;
+                                    }
+                                    if (what != nullptr && ++bad_pages <= 1)
+                                        first_bad = std::string(" - first: QSA state ") + std::to_string(j) + ", slot " + std::to_string(s) + ", page " + std::to_string(blk) + " (" + what + ")";
+                                }
+                            }
+                            std::fprintf(stderr, "strata audit: kv: %lld of %lld resident pages differ from the host copy, %lld map entries disagree (%lld streamed states, %lld cells, %.0f ms)%s\n",
+                                         (long long) bad_pages, (long long) pages, (long long) bad_map, (long long) states, (long long) L,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t_k).count(), first_bad.c_str());
+                        }
+                    }
+                }
+            }
             if (o.lookup_chain > 0)
                 std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);

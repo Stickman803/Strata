@@ -1,6 +1,7 @@
 // A GDN layer's dense half as one resident program on RDNA2 (src/kernels/cuda/rdna_prog.cuh).  STRATA_SIDE & 32.
 #pragma once
 #include <cstdint>
+#include <string>
 namespace strata::kernels {
 struct LayerProg {
     struct Hc { const float* norm; const int8_t* down; const float* sd; const int8_t* up; const float* su; const uint16_t* inj; } hc[2];
@@ -39,7 +40,12 @@ void rdna_prog2_layer(int tab, const LayerProg& p, const LayerFfn& f, const Laye
 void rdna_prog2_run(int tab, int T, int s0, int s1, bool commit, const int32_t* step, void* stream);   // step: T x {position, cells, blocks, width}, device
 void rdna_prog2_keep(const int32_t* keep, void* stream);                     // after a window: *keep of its tokens stay in the GDN layers' logs
 void rdna_tail_commit(const float* raw, long long stride, const int32_t* keep, const float* const* snap, float* const* tail, int n, void* stream);   // the same for the QSA indexers' tails
-void rdna_prog2_fold(void* stream);                                          // the logs into the states, before anything else reads them
+void rdna_prog2_fold(void* stream);
+void rdna_prog2_words(long long* o);
+void rdna_prog2_dump(const char* path);
+long long rdna_prog2_lognan();
+void rdna_prog2_statenan(long long* o);   // DIAG: non-finite GDN state values and summed log gates, the log's count and next position (synchronizes)
+std::string rdna_prog2_nanreport();   // DIAG: " L<layer>:s<state>/h<halfs>/g<log>" non-finite counts by GDN layer (synchronizes)   // DIAG: how many non-finite values the GDN logs hold, every slot (synchronizes; -1: no program)   // DIAG: the GDN states, half copies, logs and the n-gram ring the next window reads, raw (synchronizes)   // DIAG (gibberish 2026-12-10): o[0..1] the GDN log's count and next position, o[2..4] the waiting window's words (width, commits run, last wait), o[5] the host's ticket (synchronizes)                                          // the logs into the states, before anything else reads them
 void rdna_prog2_prof(int T);                                                 // a profiling build (LP_PROF, STRATA_P2_PROF=1): takes a finished window's job times
 unsigned rdna_prog2_error();                                                 // nonzero: a program gave up at a gate (reads the card)
 void rdna_prog2_test();                                                      // the next window loses a group (STRATA_TEST_GROUP=N: every N-th; builds with LP_PROF)

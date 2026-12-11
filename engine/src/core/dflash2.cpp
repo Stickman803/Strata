@@ -1404,6 +1404,10 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         std::atomic_thread_fence(std::memory_order_seq_cst);
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
 
+        // DIAG (gibberish hunt): STRATA_DIAG_CTXLOG=1 copies the rows back but skips the host log; 2 = this path as with the log off;
+        // 3 = the log on but rows outside the ring's reach are skipped (no fc / copy for them)
+        static const int diag_ctxlog = [] { const char* e = std::getenv("STRATA_DIAG_CTXLOG"); return e ? std::atoi(e) : 0; }();
+        const bool lg = log_on_ && diag_ctxlog != 2;
         bool slot_pend[2] = {false, false};
         int64_t slot_p0[2] = {-1, -1};
         int slot_cnt[2] = {0, 0};
@@ -1414,7 +1418,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                 err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (log_on_) log_rows(slot_p0[s], slot_cnt[s], cb->h_logq[s], cb->h_logd[s]);
+            if (lg && diag_ctxlog != 1) log_rows(slot_p0[s], slot_cnt[s], cb->h_logq[s], cb->h_logd[s]);
             return true;
         };
 
@@ -1423,15 +1427,15 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             for (int64_t r0 = 0; r0 < n; r0 += B, ++b_idx) {
                 const int m = (int) std::min<int64_t>(B, n - r0);
                 const bool need_kv = (r0 + m) > (n - kRing);
-                if (!log_on_ && !need_kv) continue;
+                if ((!lg || diag_ctxlog == 3) && !need_kv) continue;
                 const int s = b_idx & 1;
-                if (log_on_ && !flush_slot(s)) return false;
+                if (lg && !flush_slot(s)) return false;
 
                 kernels::df2_iota_pos(cb->pos, (int32_t) (pos0 + r0), m, cs_);
                 kernels::df2_quant_rows(taps + (size_t) r0 * (size_t) tap_n, tap_n, m, cb->xqc, cb->xdc, cs_);
                 gemm({"fc.weight"}, {cb->fcy}, m, cs_, cb->xqc, cb->xdc, /*prefer_tc=*/true);
                 kernels::df2_rms_quant(cb->fcy, f32("hidden_norm.weight"), nullptr, m, N_, eps_, cb->xqc, cb->xdc, cs_);
-                if (log_on_) {
+                if (lg) {
                     cudaMemcpyAsync(cb->h_logq[s], cb->xqc, (size_t) m * N_, cudaMemcpyDeviceToHost, cs_);
                     cudaMemcpyAsync(cb->h_logd[s], cb->xdc, (size_t) m * (N_ / 32) * sizeof(float), cudaMemcpyDeviceToHost, cs_);
                     cudaEventRecord(cb->ev[s], cs_);
@@ -1465,7 +1469,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        if (log_on_ && (!flush_slot(0) || !flush_slot(1))) return false;
+        if (lg && (!flush_slot(0) || !flush_slot(1))) return false;
         have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
         ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
         return true;

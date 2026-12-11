@@ -476,17 +476,24 @@ H2Head* h2_create(int type, const void* weights, int n_in, int n_out, size_t* by
     std::fprintf(stderr, main ? "strata h2: the head is a search now: a 2-bit copy of %d rows (%.0f MiB, %.3f of a row's energy lost)\n" : "strata h2: so is the drafter's: %d rows (%.0f MiB, %.3f lost)\n", n_out, pl.size() / 1048576.0, e / n_out);
     return h;
 }
-__global__ void __launch_bounds__(32) take_kernel(int32_t* dst, const volatile int32_t* src, int n, volatile int32_t* ack) {
-    int v = 0;
-    for (int i = threadIdx.x; i < n; i += 32) { const int x = src[i]; if (i == 0) v = x; dst[i] = x; }
-    if (threadIdx.x == 0) { __threadfence_system(); *ack = v; __threadfence_system(); }
+// The count first (the host writes it last), then the rest: a block read while the host stages it is either the old count or whole.  consume: a block is
+// kept once - its count goes back to 0 before *ack says it was read, so a commit that runs again or before the host staged it keeps nothing (gibberish
+// 2026-12-10: a window that gave up waiting let the commit behind it run on the last window's block, and that commit kept those tokens a second time)
+__global__ void __launch_bounds__(32) take_kernel(int32_t* dst, volatile int32_t* src, int n, volatile int32_t* ack, int consume) {
+    __shared__ int v0;
+    if (threadIdx.x == 0) { v0 = src[0]; __threadfence_system(); }
+    __syncthreads();
+    const int v = v0;
+    for (int i = threadIdx.x; i < n; i += 32) dst[i] = i == 0 ? v : src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) { if (consume && v != 0) src[0] = 0; __threadfence_system(); *ack = v; __threadfence_system(); }
 }
 __global__ void __launch_bounds__(32) spin_kernel(const volatile uint32_t* go, uint32_t want) {
     if (threadIdx.x != 0) return;
     const unsigned long long t0 = wall_clock64();
     while ((int32_t) (*go - want) < 0 && wall_clock64() - t0 < 300000ull) __builtin_amdgcn_s_sleep(4);
 }
-void behind_take(int32_t* dst, const int32_t* src, int n, int32_t* ack, void* stream) { take_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(dst, src, n, ack); h2_check("behind_take"); }
+void behind_take(int32_t* dst, const int32_t* src, int n, int32_t* ack, void* stream, bool consume) { take_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(dst, (int32_t*) src, n, ack, consume ? 1 : 0); h2_check("behind_take"); }
 void behind_spin(const uint32_t* go, uint32_t ticket, void* stream) { spin_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(go, ticket); h2_check("behind_spin"); }
 void h2_destroy(H2Head* h) { if (!h) return; for (void* p : {(void*) h->plane, (void*) h->rs, (void*) h->csd, (void*) h->work}) if (p) cudaFree(p); delete h; }
 
@@ -522,7 +529,7 @@ void h2_top16(H2Head*, const float*, const void*, int, const int32_t*, float*, i
 bool h2_enabled() { return false; }
 H2Head* h2_create(int, const void*, int, int, size_t*) { return nullptr; }
 void h2_destroy(H2Head*) {}
-void behind_take(int32_t*, const int32_t*, int, int32_t*, void*) {}
+void behind_take(int32_t*, const int32_t*, int, int32_t*, void*, bool) {}
 void behind_spin(const uint32_t*, uint32_t, void*) {}
 void h2_run(H2Head*, const float*, const void*, int, H2Shared*, int32_t*, uint32_t*, int, void*, const int32_t*) {}
 #endif

@@ -801,6 +801,30 @@ __global__ void tail_commit_kernel(TailArgs a) { const int s = blockIdx.x, l = b
 void rdna_tail_commit(const float* raw, long long stride, const int32_t* keep, const float* const* snap, float* const* tail, int n, void* stream) {
     TailArgs a{}; a.raw = raw; a.stride = stride; a.keep = keep; for (int i = 0; i < n; ++i) { a.snap[i] = snap[i]; a.tail[i] = tail[i]; } tail_commit_kernel<<<dim3(3, n), 128, 0, (cudaStream_t) stream>>>(a); }
 void rdna_prog2_keep(const int32_t* keep, void* stream) { int d = 0; cudaGetDevice(&d); side::lp2::log_keep(g_prog2[d].lgp, keep, (cudaStream_t) stream); }
+void rdna_prog2_words(long long* o) { int d = 0; cudaGetDevice(&d); int l[2] = {-7, -7}; uint32_t a[3] = {0, 0, 0}; cudaDeviceSynchronize(); if (g_prog2[d].lgp) cudaMemcpy(l, g_prog2[d].lgp, 8, cudaMemcpyDeviceToHost); if (g_any.d) cudaMemcpy(a, g_any.d, 12, cudaMemcpyDeviceToHost); (void) cudaGetLastError(); o[0] = l[0]; o[1] = l[1]; o[2] = a[0]; o[3] = a[1]; o[4] = a[2]; o[5] = g_any.at; }
+void rdna_prog2_dump(const char* path) {   // DIAG (gibberish 2026-12-10): what the next window reads, raw: per GDN layer its state, its half copy and its log; the n-gram ring, factors and history
+    int d = 0; cudaGetDevice(&d); Prog2Ws& w = g_prog2[d]; if (w.used < 1) return; cudaDeviceSynchronize(); std::FILE* f = std::fopen(path, "wb"); if (!f) return;
+    std::vector<char> b; auto put = [&](const char* nm, int l, const void* p, size_t bytes) { if (!p) return; b.resize(bytes); if (cudaMemcpy(b.data(), p, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) { (void) cudaGetLastError(); return; } char h[16] = {}; std::snprintf(h, sizeof h, "%s", nm); const long long hb[2] = {l, (long long) bytes}; std::fwrite(h, 16, 1, f); std::fwrite(hb, 8, 2, f); std::fwrite(b.data(), 1, bytes, f); };
+    put("lgp", -1, w.lgp, 8);
+    for (int l = 0; l < 40; ++l) { const side::lp2::Args& a = w.host[0][(size_t) l]; if (a.qsa || a.lg == nullptr) continue; put("state", l, a.state, (size_t) 32 * 128 * 128 * 4); put("sh", l, a.sh, (size_t) 1 << 20); put("lg", l, a.lg, (size_t) 32 * side::lp2::LC * 256 * 4); put("lgc", l, a.lgc, (size_t) 32 * side::lp2::LC * 4); }
+    const side::lp2::Args& p1 = w.host[0][1]; put("pring", -1, p1.pring, (size_t) 32 * 2048 * 4); put("pcg", -1, p1.pcg, (size_t) 32 * 4 * 4); put("phist", -1, p1.phist, (size_t) 8192 * 9 * 4);
+    std::fclose(f); }
+__global__ void lognan_kernel(const side::lp2::Args* tab, unsigned* out) { const side::lp2::Args& a = tab[blockIdx.y]; if (a.qsa || a.lg == nullptr) return; unsigned n = 0; for (int i = blockIdx.x * 256 + threadIdx.x; i < 32 * side::lp2::LC * 256; i += gridDim.x * 256) { const float v = a.lg[i]; n += !(v == v) || __builtin_isinf(v); } if (n) atomicAdd(out, n); }
+std::string rdna_prog2_nanreport() {   // DIAG: per GDN layer: non-finite values in its state, its half copy, its log
+    int d = 0; cudaGetDevice(&d); Prog2Ws& w = g_prog2[d]; std::string out; if (w.used < 1) return out; cudaDeviceSynchronize(); std::vector<float> b; std::vector<uint16_t> hb;
+    for (int l = 0; l < 40; ++l) { const side::lp2::Args& a = w.host[0][(size_t) l]; if (a.qsa || a.lg == nullptr) continue; long long ns = 0, nh = 0, nl = 0;
+        b.resize((size_t) 32 * 128 * 128); if (cudaMemcpy(b.data(), a.state, b.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) for (float v : b) ns += !std::isfinite(v);
+        hb.resize((size_t) 1 << 19); if (cudaMemcpy(hb.data(), a.sh, hb.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess) for (uint16_t v : hb) nh += (v & 0x7c00) == 0x7c00;
+        b.resize((size_t) 32 * side::lp2::LC * 256); if (cudaMemcpy(b.data(), a.lg, b.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) for (float v : b) nl += !std::isfinite(v);
+        (void) cudaGetLastError(); if (ns || nh || nl) out += " L" + std::to_string(l) + ":s" + std::to_string(ns) + "/h" + std::to_string(nh) + "/g" + std::to_string(nl); }
+    return out; }
+__global__ void statenan_kernel(const side::lp2::Args* tab, unsigned* out) { const side::lp2::Args& a = tab[blockIdx.y]; if (a.qsa || a.lg == nullptr) return; unsigned n = 0, m = 0; for (int i = blockIdx.x * 256 + threadIdx.x; i < 32 * 128 * 128; i += gridDim.x * 256) { const float v = a.state[i]; n += !(v == v) || __builtin_isinf(v); } for (int i = blockIdx.x * 256 + threadIdx.x; i < 32 * side::lp2::LC; i += gridDim.x * 256) { const float v = a.lgc[i]; m += !(v == v) || __builtin_isinf(v); } if (n) atomicAdd(out, n); if (m) atomicAdd(out + 1, m); }
+void rdna_prog2_statenan(long long* o) {   // DIAG: o[0] non-finite GDN state values, o[1] non-finite summed log gates, o[2..3] the log's count and next position (synchronizes)
+    o[0] = o[1] = o[2] = o[3] = -1; int d = 0; cudaGetDevice(&d); Prog2Ws& w = g_prog2[d]; if (w.tab == nullptr || w.used < 1) return; static unsigned* c = nullptr; if (!c && cudaMalloc((void**) &c, 8) != cudaSuccess) { c = nullptr; return; }
+    unsigned h[2] = {0, 0}; int l[2] = {0, 0}; cudaMemset(c, 0, 8); statenan_kernel<<<dim3(64, 40), 256>>>(w.tab, c); if (cudaMemcpy(h, c, 8, cudaMemcpyDeviceToHost) != cudaSuccess || cudaMemcpy(l, w.lgp, 8, cudaMemcpyDeviceToHost) != cudaSuccess) { (void) cudaGetLastError(); return; } o[0] = h[0]; o[1] = h[1]; o[2] = l[0]; o[3] = l[1]; }
+long long rdna_prog2_lognan() {   // DIAG: non-finite values in the GDN layers' logs, every slot (synchronizes)
+    int d = 0; cudaGetDevice(&d); Prog2Ws& w = g_prog2[d]; if (w.tab == nullptr || w.used < 1) return -1; static unsigned* c = nullptr; if (!c && cudaMalloc((void**) &c, 4) != cudaSuccess) { c = nullptr; return -1; }
+    unsigned h = 0; cudaMemset(c, 0, 4); lognan_kernel<<<dim3(64, 40), 256>>>(w.tab, c); if (cudaMemcpy(&h, c, 4, cudaMemcpyDeviceToHost) != cudaSuccess) { (void) cudaGetLastError(); return -1; } return h; }
 void rdna_prog2_fold(void* stream) { int d = 0; cudaGetDevice(&d); const Prog2Ws& w = g_prog2[d]; if (w.tab != nullptr && w.used > 0) side::lp2::fold_all(w.tab, 40, w.lgp, (cudaStream_t) stream); }
 static void prog2_segs(Prog2Ws& w, std::vector<side::lp2::Args>& h) {
     using namespace side::lp2; std::vector<Seg> v; uint32_t at = 0; const uint32_t S = NG * prog2_pfw(); auto add = [&](const void* p, size_t n) { if (p) { v.push_back({(unsigned long long) p, at, (uint32_t) n}); at += (uint32_t) ((n + 4095) / 4096); } };
@@ -977,6 +1001,11 @@ void rdna_prog2_sync() {}
 void rdna_prog2_keep(const int32_t*, void*) {}
 void rdna_tail_commit(const float*, long long, const int32_t*, const float* const*, float* const*, int, void*) {}
 void rdna_prog2_fold(void*) {}
+void rdna_prog2_words(long long* o) { for (int i = 0; i < 6; ++i) o[i] = -1; }
+void rdna_prog2_dump(const char*) {}
+long long rdna_prog2_lognan() { return -1; }
+void rdna_prog2_statenan(long long* o) { o[0] = o[1] = o[2] = o[3] = -1; }
+std::string rdna_prog2_nanreport() { return {}; }
 bool rdna_prog2_ple_on() { return false; }
 void* rdna_prog2_ple(int, float*, const float*, const float*, const float*, const uint16_t*) { return nullptr; }
 void rdna_prog2_prof(int) {}

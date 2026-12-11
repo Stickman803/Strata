@@ -243,6 +243,49 @@ bool PeerExperts::bind_window_error(int par, uint32_t* h_err) {
 
 PeerExperts::~PeerExperts() { close(); }
 
+int64_t PeerExperts::audit(int64_t& checked, std::string& first, int64_t from, int64_t count) {
+    checked = 0;
+    if (device_ < 0 || src_ == nullptr) return 0;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(device_);
+    // its own non-blocking stream: the legacy stream would wait for a window armed on the card (STRATA_ANY), forever
+    cudaStream_t as = nullptr;
+    cudaStreamCreateWithFlags(&as, cudaStreamNonBlocking);
+    std::vector<uint8_t> got;
+    int64_t bad = 0, n_res = 0, k = -1;
+    std::string e;
+    for (int32_t s : res_) n_res += s >= 0;
+    if (n_res > 0) from %= n_res;
+    for (int64_t l = 0; l < n_layers_ && (count < 0 || checked < count); ++l)
+        for (int64_t x = 0; x < n_expert_ && (count < 0 || checked < count); ++x) {
+            const int32_t sl = res_[(size_t) (l * n_expert_ + x)];
+            if (sl < 0 || ++k < from) continue;
+            const uint8_t* b = src_->blob(l, x);
+            if (b == nullptr) continue;
+#if defined(STRATA_HAVE_Q4S)
+            const int64_t nb = (int64_t) lay.blob_bytes(l, x);
+#else
+            const int64_t nb = (int64_t) lay.blob_bytes(l);
+#endif
+            ++checked;
+            got.resize((size_t) nb);
+            if (cudaMemcpyAsync(got.data(), cache_.device_slot(sl), (size_t) nb, cudaMemcpyDeviceToHost, as) != cudaSuccess ||
+                cudaStreamSynchronize(as) != cudaSuccess) { first += "  peer read failed\n"; ++bad; break; }
+            if (std::memcmp(got.data(), b, (size_t) nb) != 0) {
+                size_t at = 0;
+                while (at < (size_t) nb && got[at] == b[at]) ++at;
+                if (++bad <= 12) first += "  peer layer " + std::to_string(l) + " expert " + std::to_string(x) + " slot " + std::to_string(sl) +
+                                          ": differs from byte " + std::to_string(at) + " of " + std::to_string(nb) + "\n";
+            }
+        }
+    cudaStreamDestroy(as);
+    cudaSetDevice(prev);
+    (void) e;
+    return bad;
+}
+
 void PeerExperts::close() {
     if (worker_ != nullptr) {
         join_window();

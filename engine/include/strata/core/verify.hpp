@@ -48,6 +48,7 @@
 #include <vector>
 
 namespace strata::core {
+extern float* g_diag_tapall;   // DIAG (gibberish 2026-12-10): STRATA_DIAG_TAP_ALL, every layer's block input [max_t][40][n_embd]
 
 class PeerExperts;
 
