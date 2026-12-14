@@ -163,6 +163,8 @@
 #if defined(_WIN32)
 #include <emmintrin.h>
 #include <intrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>   // rr_fill's _mm_* (x86 Linux); other targets take its scalar loop
 #endif
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/bdone_drafts.hpp"
@@ -16632,7 +16634,11 @@ int main(int argc, char** argv) {
                 const int32_t *a = host_res.data() + l * g.n_expert, *b = peer.res_row(l);
                 for (int w = 0; w < 8; ++w, a += 32, b += 32) {
                     uint32_t m = 0;
+#if defined(_WIN32) || defined(__SSE2__)
                     for (int i = 0; i < 32; i += 4) m |= (uint32_t) _mm_movemask_ps(_mm_castsi128_ps(_mm_and_si128(_mm_loadu_si128((const __m128i*) (a + i)), _mm_loadu_si128((const __m128i*) (b + i))))) << i;
+#else
+                    for (int i = 0; i < 32; ++i) m |= ((uint32_t) (a[i] & b[i]) >> 31) << i;   // the sign bits, as _mm_movemask_ps reads them
+#endif
                     loc[l * 8 + w] = ~m;
                 }
             }
@@ -16775,7 +16781,11 @@ int main(int argc, char** argv) {
                     const uint32_t* here = ver.resident_map() + l * 8;
                     for (int i = 0; i < 8 * T; ++i) { const int e = h[i] & 255; u[e] += 1.0f; rr_want += !((here[e >> 5] >> (e & 31)) & 1u); }
                     for (int i = 0; i < 8 * T; ++i)
+#if defined(_WIN32)
                         for (uint32_t m = (uint32_t) h[64 + i]; m != 0; m &= m - 1) { unsigned long b = 0; _BitScanForward(&b, m); u[(i & 7) * 32 + (int) b] += 1.0f; ++rr_want; }
+#else
+                        for (uint32_t m = (uint32_t) h[64 + i]; m != 0; m &= m - 1) { const int b = __builtin_ctz(m); u[(i & 7) * 32 + b] += 1.0f; ++rr_want; }
+#endif
                 }
                 if (peer.valid() && peer.hot_list() != nullptr) {   // what the peer reads ahead next window: worked out once the draft is rung
                     hot_T = T;

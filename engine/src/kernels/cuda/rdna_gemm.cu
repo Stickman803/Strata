@@ -4,6 +4,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE): the card STRATA_RG_CHECK follows
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -62,14 +63,15 @@ bool rdna_hc_read(const uint16_t* x, int64_t ldx, int kq, const void* down, cons
     else rg_dense<100, 1><<<gu, 256, 0, s>>>((const uint8_t*) up, sup, R, 256, L, ls, (int) R, 0, gated, D, 0, (int) T, TT, (int) D, 0);
     return fine("hc");
 }
-// STRATA_RG_CHECK=1: every expert launch runs on the old grouped kernels too, and the rows are compared on the host
+// STRATA_RG_CHECK=1: every expert launch runs on the old grouped kernels too, and the rows are compared on the host.  One ExpCheck, so one card: the engine's
+// main card (STRATA_PRIMARY_DEVICE; 0 on a single card).  A helper card's launches are not checked.
 struct ExpCheck { bool on = std::getenv("STRATA_RG_CHECK") != nullptr; void* xq = nullptr; size_t xn = 0; void* scr = nullptr; size_t sn = 0; float* out = nullptr; size_t on_ = 0; int32_t* id = nullptr; size_t in = 0; const void* img = nullptr; int64_t T = 0; int calls = 0, bad = 0; } g_ec;
 template <class P> bool ec_fit(P*& p, size_t& have, size_t need) { if (have >= need) return true; cudaDeviceSynchronize(); if (p) cudaFree(p); p = nullptr; have = 0; if (cudaMalloc((void**) &p, need) != cudaSuccess) { (void) cudaGetLastError(); p = nullptr; return false; } have = need; return true; }
-void rdna_expert_quantize(const float* x, int64_t T, int64_t n, void* out, void* stream) { if (g_ec.on && dev_now() == 1) { if (ec_fit(g_ec.xq, g_ec.xn, (size_t) T * (size_t) (n / 32) * 36)) { g_old_experts = true; native_expert_i8_quantize(x, T, n, g_ec.xq, stream); g_old_experts = false; g_ec.img = out; g_ec.T = T; } else g_ec.img = nullptr; }
+void rdna_expert_quantize(const float* x, int64_t T, int64_t n, void* out, void* stream) { if (g_ec.on && dev_now() == strata::core::primary_device()) { if (ec_fit(g_ec.xq, g_ec.xn, (size_t) T * (size_t) (n / 32) * 36)) { g_old_experts = true; native_expert_i8_quantize(x, T, n, g_ec.xq, stream); g_old_experts = false; g_ec.img = out; g_ec.T = T; } else g_ec.img = nullptr; }
     rg_quant<float, 64><<<(unsigned) ((T * (n / 256) + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, n, (int) n, (int) T, (uint8_t*) out, (int) (n + n / 8)); fine("quantize"); }
 const void* g_ech = nullptr;
 void ec_compare(const NativeExpertLayout& L, const unsigned long long* gp, const int32_t* gs, const int32_t* ng, const int32_t* tok, int64_t cg, int64_t ce, const void* x, const float* mine, void* stream) {
-    ExpCheck& c = g_ec; if (!c.on || c.img != x || dev_now() != 1) return; const int call = c.calls++;
+    ExpCheck& c = g_ec; if (!c.on || c.img != x || dev_now() != strata::core::primary_device()) return; const int call = c.calls++;
     if (!ec_fit(c.scr, c.sn, native_expert_i8_scratch_bytes(ce, cg, L.n_ff) + 4096) || !ec_fit(c.out, c.on_, (size_t) ce * L.n_embd * 4) || !ec_fit(c.id, c.in, (size_t) ce * 4)) { std::fprintf(stderr, "rg check: no memory for %lld rows\n", (long long) ce); return; }
     std::vector<int32_t> id((size_t) ce); for (size_t i = 0; i < id.size(); ++i) id[i] = (int32_t) i; cudaMemcpy(c.id, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
     g_old_experts = true; native_expert_i8(L, gp, gs, ng, c.id, tok, cg, ce, c.xq, c.scr, c.out, stream); g_old_experts = false; cudaStreamSynchronize((cudaStream_t) stream);

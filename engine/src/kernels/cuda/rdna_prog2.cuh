@@ -224,7 +224,7 @@ __device__ __forceinline__ u32 rahead(KSeg* g, u32 c, u32 e, u32 inc, int lane, 
         ".Lra%=_3:\n\ts_load_dwordx2 %[b], %[g], %[gi]\n\ts_load_dword %[x], %[g], %[gi] offset:0x8\n\ts_load_dword %[y], %[g], %[gi] offset:0xc\n\ts_waitcnt lgkmcnt(0)\n\ts_sub_u32 %[x], %[c], %[x]\n\ts_lshl_b32 %[x], %[x], 12\n\ts_sub_u32 %[y], %[y], 4\n\tv_or_b32_e32 %[o], %[x], %[l]\n\tv_min_u32_e32 %[o], %[y], %[o]\n\t"
         "global_load_dword %[v], %[o], %[b]\n\ts_add_u32 %[n], %[n], 1\n\ts_add_u32 %[c], %[c], %[i]\n\ts_cmp_gt_u32 %[d], 1\n\ts_cbranch_scc1 .Lra%=_5\n\ts_cmp_eq_u32 %[d], 1\n\ts_cbranch_scc1 .Lra%=_4\n\ts_waitcnt vmcnt(0)\n\ts_branch .Lra%=_1\n"
         ".Lra%=_4:\n\ts_waitcnt vmcnt(1)\n\ts_branch .Lra%=_1\n.Lra%=_5:\n\ts_cmp_gt_u32 %[d], 2\n\ts_cbranch_scc1 .Lra%=_6\n\ts_waitcnt vmcnt(3)\n\ts_branch .Lra%=_1\n.Lra%=_6:\n\ts_waitcnt vmcnt(7)\n\ts_branch .Lra%=_1\n.Lra%=_9:\n\ts_waitcnt vmcnt(0)"
-        : [n] "+s"(n), [gi] "+s"(gi), [c] "+s"(c), [x] "=&s"(x), [y] "=&s"(y), [b] "=&s"(b), [v] "=&v"(v), [o] "=&v"(o) : [g] "s"(g), [e] "s"(e), [i] "s"(inc), [d] "s"(dp), [l] "v"((u32) lane * 128u), [w] "v"((u32) lds_) : "scc", "memory");
+        : [n] "+s"(n), [gi] "+s"(gi), [c] "+s"(c), [x] "=&s"(x), [y] "=&s"(y), [b] "=&s"(b), [v] "=&v"(v), [o] "=&v"(o) : [g] "s"(g), [e] "s"(e), [i] "s"(inc), [d] "s"(dp), [l] "v"((u32) lane * 128u), [w] "v"((u32) (uintptr_t) lds_) : "scc", "memory");
     return n;
 }
 constexpr int NXT = ZW + 1;   // the LDS word where a job of a many-job phase leaves the job its group runs next.  It is claimed after the gate: claimed before it, the first groups to arrive took two each and the rest stood by
