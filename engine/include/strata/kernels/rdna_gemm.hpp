@@ -20,6 +20,9 @@ bool rdna_hc_read(const uint16_t* x, int64_t ldx, int kq, const void* down, cons
 void rdna_expert_quantize(const float* x, int64_t T, int64_t n, void* out, void* stream);
 bool rdna_experts(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
                   int64_t cap_groups, int64_t cap_entries, const void* x, void* scratch, float* out, void* stream);
+/// After rdna_experts declined a layer while bit 4 is on (types it does not cover): rewrites the entries' rows of that image as the old kernels' q8_1 rows,
+/// entry e at row e, and points x_old / tok_old at them (an identity token map).  false: nothing to do (bit 4 off, the image is q8_1 already).
+bool rdna_experts_old_image(const NativeExpertLayout& L, const int32_t* tok, int64_t cap_entries, const void* x, void* stream, const void** x_old, const int32_t** tok_old);
 /// qsa_prompt_attn_batch for int8 K / V (bit 8): q is used up, its rows are rewritten as the kernel's 16-bit image.
 bool rdna_prompt_attn(const float* q, const QsaAttnPools& p, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 }  // namespace strata::kernels

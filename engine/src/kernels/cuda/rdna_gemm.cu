@@ -27,6 +27,22 @@ uint8_t* scratch(size_t n) {   // one growing buffer a card; the prompt path run
 int run_len(int64_t T, int64_t groups, int lo = 64) { return (int) std::max<int64_t>(lo, std::min<int64_t>(1024, (T * groups / 360 + 7) / 8 * 8)); }   // tokens a group: about 360 groups a launch, 60 run at once
 int block_bytes(int ty) { return ty == 8 ? 272 : ty == 12 ? 144 : ty == 13 ? 176 : ty == 23 ? 136 : 0; }
 bool fine(const char* w) { const cudaError_t e = cudaGetLastError(); if (e == cudaSuccess) return true; std::fprintf(stderr, "strata rg: %s: %s\n", w, cudaGetErrorString(e)); std::exit(1); }
+// Q8_0 weights stay on the old products unless STRATA_RG_Q8=1: rg_dec<8> gives a row's eight Q8_0 blocks one scale (the largest block scale), so a block whose
+// scale is much smaller keeps only a few levels (the shared expert's products measured 7.6-34 % off, growing with depth; Skyrion9, Strata#9239, 2026-12-16)
+bool rg_q8() { static const bool on = [] { const char* e = std::getenv("STRATA_RG_Q8"); return e && std::atoi(e) != 0; }(); return on; }
+// An expert layer the int8 broadcast kernels do not cover runs on the old int8 kernels.  Its activations were already written as this file's image (codes, then a
+// float scale every 64 columns, n * 9 / 8 bytes a row), so each entry's row is rewritten as the old kernels' blocks (36 bytes a 32 columns: the scale as FP32 where
+// q8_1 keeps its half2, then 32 codes; i8_quantize_kernel's image): the same codes and scales, nothing re-rounded.  Entry e gets row e, so the old kernels read
+// them through an identity token map.
+__global__ void __launch_bounds__(256) rg_to_q81(const uint8_t* __restrict__ X, int stride, int n, const int32_t* __restrict__ tok, int ce, uint8_t* __restrict__ out) {
+    const int per = n >> 5; const long long u = (long long) blockIdx.x * 256 + threadIdx.x; if (u >= (long long) ce * per) return; const int e = (int) (u / per), b = (int) (u - (long long) e * per);
+    const uint8_t* row = X + (size_t) tok[e] * stride; const u32* c = reinterpret_cast<const u32*>(row + b * 32); const float d = reinterpret_cast<const float*>(row + n)[b >> 1];
+    u32* o = reinterpret_cast<u32*>(out + (size_t) u * 36);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[1 + i] = c[i];
+    o[0] = __float_as_uint(d);   // FP32, as i8_put_scale writes it (12-16: a half2 (d, d * sum) here sent KL from 0.054 to 0.33)
+}
+struct OldImage { uint8_t* p = nullptr; size_t n = 0; int32_t* id = nullptr; size_t in = 0; } g_old[8];
 }  // namespace
 static bool g_old_experts = false;   // the check runs the old kernels
 int rdna_gemm_bits() {
@@ -36,8 +52,11 @@ int rdna_gemm_bits() {
     return ok[d] > 0 ? want : 0;
 }
 bool rdna_gemm_native(const uint16_t* x, int64_t ldx, int type, const void* W, float* y, int64_t ldy, int64_t T, int64_t n_out, int64_t n_in, void* stream, bool same_x) {
-    const int bb = block_bytes(type), nb = n_in >= 2048 ? 8 : (int) (n_in / 256); if (!(rdna_gemm_bits() & 1) || bb == 0 || T < 32 || n_out < 64 || (n_in % 2048 != 0 && n_in != 512 && n_in != 256)) return false;
-    const int stride = (int) (n_in + n_in / 8); uint8_t* X = scratch((size_t) T * stride); if (!X) return false; cudaStream_t s = (cudaStream_t) stream; Scratch& h = g_sc[dev_now()];
+    const int bb = block_bytes(type), nb = n_in >= 2048 ? 8 : (int) (n_in / 256); Scratch& h = g_sc[dev_now()];
+    // a product this path declines leaves no image behind: the next call's same_x would otherwise find the image of an earlier x held at the same pointer
+    // (attn_gate after a declined attn_qkv, ffn_up_shexp after ffn_gate_shexp; Skyrion9, Strata#9239)
+    if (!(rdna_gemm_bits() & 1) || bb == 0 || (type == 8 && !rg_q8()) || T < 32 || n_out < 64 || (n_in % 2048 != 0 && n_in != 512 && n_in != 256)) { h.x = nullptr; return false; }
+    const int stride = (int) (n_in + n_in / 8); uint8_t* X = scratch((size_t) T * stride); if (!X) { h.x = nullptr; return false; } cudaStream_t s = (cudaStream_t) stream;
     const bool have = same_x && h.x == x && h.T == T && h.k == n_in; h.x = x; h.T = T; h.k = n_in;
     if (!have) rg_quant<uint16_t, 64><<<(unsigned) ((T * (n_in / 256) + 7) / 8), 256, 0, s>>>(x, ldx > 0 ? ldx : n_in, (int) n_in, (int) T, X, stride);
     const int sets = (int) ((n_out + 64 * (8 / nb) - 1) / (64 * (8 / nb))), TT = run_len(T, sets); const dim3 g(sets, (unsigned) ((T + TT - 1) / TT)); const long long wrow = (n_in / 256) * bb; if (ldy <= 0) ldy = n_out;
@@ -82,7 +101,11 @@ void ec_compare(const NativeExpertLayout& L, const unsigned long long* gp, const
 }
 bool rdna_experts(const NativeExpertLayout& L, const unsigned long long* gp, const int32_t* gs, const int32_t* ng, const int32_t* tok, int64_t cg, int64_t ce, const void* x, void* sc, float* out, void* stream) {
     const int gb = block_bytes(L.gu_type), db = block_bytes(L.d_type); if (!(rdna_gemm_bits() & 4)) return false;
-    if (gb == 0 || db == 0 || L.n_embd != 2048 || L.n_ff != 512) { std::fprintf(stderr, "strata rg: experts of types %d / %d are not covered (STRATA_RG without 4)\n", L.gu_type, L.d_type); std::exit(1); }
+    static const bool force_old = [] { const char* e = std::getenv("STRATA_RG_EXPERTS_OLD"); return e && std::atoi(e) != 0; }();   // test: every layer takes the fallback
+    if (force_old || gb == 0 || db == 0 || L.n_embd != 2048 || L.n_ff != 512) {   // the old int8 kernels take this layer (rdna_experts_old_image rewrites its activations for them)
+        static unsigned long long said = 0; const unsigned long long k = 1ull << ((L.gu_type * 37 + L.d_type) & 63); if (!(said & k)) { said |= k; std::fprintf(stderr, "strata rg: experts of types %d / %d at %lld x %lld are not covered: the old int8 kernels run them\n", L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff); }
+        return false;
+    }
     static const int SL = [] { const char* e = std::getenv("STRATA_RG_RUN"); return e ? std::max(8, std::atoi(e)) : 192; }(); cudaStream_t s = (cudaStream_t) stream; const unsigned runs = (unsigned) (cg + ce / SL); uint8_t* H = (uint8_t*) (((uintptr_t) sc + 63) & ~(uintptr_t) 63);
 #define RG_GU(TY) rg_gu<TY><<<16 * runs, 256, 0, s>>>(gp, gs, ng, (long long) L.up_off, 8 * gb, gb, (const uint8_t*) x, tok, H, SL)
 #define RG_DN(TY) rg_dn<TY><<<8 * runs, 256, 0, s>>>(gp, gs, ng, (long long) L.down_off, 2 * db, db, H, out, SL)
@@ -90,6 +113,17 @@ bool rdna_experts(const NativeExpertLayout& L, const unsigned long long* gp, con
     if (L.d_type == 8) RG_DN(8); else if (L.d_type == 12) RG_DN(12); else if (L.d_type == 13) RG_DN(13); else RG_DN(23);
     g_ech = H; if (g_ec.on) ec_compare(L, gp, gs, ng, tok, cg, ce, x, out, stream);
     return fine("experts");
+}
+bool rdna_experts_old_image(const NativeExpertLayout& L, const int32_t* tok, int64_t ce, const void* x, void* stream, const void** x_old, const int32_t** tok_old) {
+    if (!(rdna_gemm_bits() & 4) || ce <= 0) return false;   // without bit 4 the activations were written as q8_1 in the first place
+    const int n = (int) L.n_embd; if (n % 256 != 0) { std::fprintf(stderr, "strata rg: an expert layer of width %d has no q8_1 image to fall back on\n", n); std::exit(1); }
+    OldImage& o = g_old[dev_now()]; const size_t need = (size_t) ce * (size_t) (n / 32) * 36, idn = (size_t) ce * 4;
+    if (o.n < need) { cudaDeviceSynchronize(); if (o.p) cudaFree(o.p); o.p = nullptr; o.n = 0; if (cudaMalloc((void**) &o.p, need) != cudaSuccess) { std::fprintf(stderr, "strata rg: no %zu MiB for the old expert kernels' activations\n", need >> 20); std::exit(1); } o.n = need; }
+    if (o.in < idn) { cudaDeviceSynchronize(); if (o.id) cudaFree(o.id); o.id = nullptr; o.in = 0; std::vector<int32_t> id((size_t) ce); for (size_t i = 0; i < id.size(); ++i) id[i] = (int32_t) i;
+        if (cudaMalloc((void**) &o.id, idn) != cudaSuccess || cudaMemcpy(o.id, id.data(), idn, cudaMemcpyHostToDevice) != cudaSuccess) { std::fprintf(stderr, "strata rg: no room for the old expert kernels' token map\n"); std::exit(1); } o.in = idn; }
+    const long long jobs = (long long) ce * (n / 32);
+    rg_to_q81<<<(unsigned) ((jobs + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) x, n + n / 8, n, tok, (int) ce, o.p); fine("old image");
+    *x_old = o.p; *tok_old = o.id; return true;
 }
 bool rdna_prompt_attn(const float* q, const QsaAttnPools& p, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (!(rdna_gemm_bits() & 8) || qsa_pools_fp8(p) || !p.k_q || !p.v_q || !p.k_scale || !p.v_scale || p.k_q4 || p.v_q4 || !p.page_table || s.head_dim != 256 || s.n_head != 8 * s.n_head_kv || s.page_size != 4 || cap <= 0 || n_q <= 0) return false;
@@ -105,5 +139,6 @@ bool rdna_gemm_native(const uint16_t*, int64_t, int, const void*, float*, int64_
 bool rdna_hc_read(const uint16_t*, int64_t, const void*, const float*, const void*, const float*, const uint16_t*, float*, float*, int64_t, int64_t, int64_t, void*) { return false; }
 void rdna_expert_quantize(const float*, int64_t, int64_t, void*, void*) {}
 bool rdna_experts(const NativeExpertLayout&, const unsigned long long*, const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t, const void*, void*, float*, void*) { return false; }
+bool rdna_experts_old_image(const NativeExpertLayout&, const int32_t*, int64_t, const void*, void*, const void**, const int32_t**) { return false; }
 #endif
 }  // namespace strata::kernels

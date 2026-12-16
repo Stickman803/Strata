@@ -7408,10 +7408,12 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
 }
 
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
-                      const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
+                      const int32_t* ent_dst, const int32_t* ent_tok_in, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1_in,
                       void* scratch, float* out, void* stream) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    if (rdna_experts(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries, x_q8_1, scratch, out, stream)) return;   // STRATA_RG & 4 (RDNA2): the same rows from rdna_gemm.cu
+    if (rdna_experts(L, grp_ptr, grp_start, n_groups, ent_tok_in, cap_groups, cap_entries, x_q8_1_in, scratch, out, stream)) return;   // STRATA_RG & 4 (RDNA2): the same rows from rdna_gemm.cu
+    const void* x_q8_1 = x_q8_1_in; const int32_t* ent_tok = ent_tok_in;
+    rdna_experts_old_image(L, ent_tok_in, cap_entries, x_q8_1_in, stream, &x_q8_1, &ent_tok);   // a layer bit 4 does not cover: its activations as q8_1 again
     if (!native_expert_i8_supported(L)) {
         std::fprintf(stderr, "native_expert_i8: gate/up type %d, down type %d at %lld x %lld is not covered\n", L.gu_type, L.d_type,
                      (long long) L.n_embd, (long long) L.n_ff);
